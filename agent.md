@@ -1,0 +1,303 @@
+# Разбор локализации и шрифтов `Elite Dangerous` (`4.4.2.1`)
+
+**Билд:** `2026.10.23.334925` (`EliteDangerous64.exe`, версия `4.4.2.1`)  
+**Каталог игры (пример):** `<Steam>\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64`  
+**Репозиторий:** `ed-localization-fix`
+
+---
+
+## 1. Виртуальная файловая система `Win64` и хеширование путей
+
+В каталоге `Win64` файлы разложены по 16 подпапкам `00`..`0f` с 40-символьными hex-именами и индексом целостности `Win64\data.ovx` (102 957 записей).
+
+Логика преобразования виртуального пути в физический (`0x1406F4D60` → `0x140543970`):
+1. Проверяется флаг хешированной ФС `byte [0x145F2C3D1]` (геттер `0x1406E5D30`).
+2. Во входном пути (например, `Win64/Global/Localised/Russian/RU.ovl`) все `/` заменяются на `\`.
+3. Путь делится по первому `\`:
+   - префикс: `Win64`,
+   - суффикс **вместе с ведущим `\`**: `\Global\Localised\Russian\RU.ovl`.
+4. Суффикс приводится к нижнему регистру (`0x14054C6E0`): `\global\localised\russian\ru.ovl`.
+5. От суффикса считается стандартный **SHA-1** (`0x140543970`: константы `0x67452301`, `0xEFCDAB89`, `0x98BADCFE`, `0x10325476`, `0xC3D2E1F0`) в нижнем регистре (40 hex-символов).
+6. Итоговый путь на диске: `Win64\0<первый_символ_хеша>\<40_hex_символов>`.
+
+---
+
+## 2. Формат и расшифровка контейнера `FREA`
+
+Загрузчик файлов (`0x1405710F3..0x140571A7B`):
+1. Читает первые 6 байт файла (`0x1405712BD..0x14057130A`):
+   - `[0..4)`: сигнатура `FREA` или `FREE`;
+   - `[4..6)`: `uint16_le` индекс ключа в глобальной таблице `0x145F2A160` (количество ключей в `0x145F2A158`).
+2. Таблица ключей инициализируется в `0x1401E4F34..0x1401E4F77`:
+   - 1 запись по адресу `0x145E66030` (`len = 270` байт, DER-структура `RSAPublicKey`, **RSA-2048**, `e = 3`).
+3. Из файла читается `RSA_size = 256` байт со смещения `6` и расшифровывается через `RSA_public_decrypt(..., RSA_PKCS1_PADDING)` (`0x144910520`).
+4. После снятия PKCS#1 v1.5 padding получается **244-байтный блок**:
+   - `[0..4)`: `uint32_le` — точный размер расшифрованного OVL-файла;
+   - `[4..36)`: 32-байтный ключ **AES-256**, побайтово по-XOR-енный с 40-символьной строкой SHA-1 имени файла в нижнем регистре (`key[i] ^= sha1_hex[i % 40]`, `0x1405719DE..0x1405719F6`);
+   - `[36..244)`: первые **208 байт** открытого OVL-файла (начинаются с `FRES\x08\x13\x00\x01`, Cobra OVL v19).
+5. Остаток файла (`[262..]`) расшифровывается **AES-256-ECB** без padding (`EVP_aes_256_ecb`, NID `426`, `0x14563B2C0`), доклеивается к первым 208 байтам и обрезается до точного размера из `[0..4)`.
+6. Ветка `0x140571A5D`: если файл не начинается с `FREA`/`FREE`, загрузчик трактует его как незашифрованный (`header_offset = 0`, размер берётся напрямую с диска).
+
+---
+
+## 3. Файлы локализации (`\global\localised\...`)
+
+Все 6 языковых пакетов представляют собой Cobra OVL v19 (`FRES`) с единственным `STATIC`-архивом (сжатие `zlib`), содержащим ровно 2 типа ресурсов:
+- `Project:ScaleformLanguageData:scaleformlanguagedata` (1 файл — `mainfonts`),
+- `FGDK:Text:txt` (~179 тыс. локализованных строк в UTF-8: `uint32 len` + `utf8_bytes`).
+
+| Язык | Виртуальный путь | Файл в `Win64` | Размер OVL (Б) | Строк `FGDK:Text:txt` | `mainfonts` → SWF-библиотека |
+|---|---|---|---|---|---|
+| **English (UK)** | `\global\localised\english\uk.ovl` | `02\21903df0cbbbfc40290cac095519f073d5567c0b` | 14 563 334 | 179 164 | `fonts_roman` |
+| **Russian (RU)** | `\global\localised\russian\ru.ovl` | `04\4039d1b36ee5e4b1a2e6827932e4b5ae3419d7dc` | 15 576 667 | 178 945 | `fonts_cyrillic` |
+| **French (FR)** | `\global\localised\french\fr.ovl` | `09\9f9d3f57133902a3e0259ba92d0a594aae0f94da` | 15 010 241 | 178 945 | `fonts_roman` |
+| **German (DE)** | `\global\localised\german\de.ovl` | `0e\e17afb98babb140c03d46525310b9a6029f6aaeb` | 14 960 231 | 178 945 | `fonts_roman` |
+| **Spanish (ES)** | `\global\localised\spanish\es.ovl` | `01\1c3c0045b6355ff822a5497d45af51a6347c4871` | 14 809 859 | 178 945 | `fonts_roman` |
+| **Portuguese (BR)** | `\global\localised\portuguese\br.ovl` | `0c\cf5470a3402e4e3c5ea75bfcc8be0768766922cc` | 14 813 664 | 178 945 | `fonts_roman` |
+
+### Маппинг шрифтов в `mainfonts.scaleformlanguagedata`
+- **EN / FR / DE / ES / PT-BR (`fonts_roman`)**:
+  - `$ParagraphFont`, `$BoldParagraphFont` → `Sintony`
+  - `$TitleFont` → `Euro Caps`
+  - `$NumeralFont` → `Telegrama Render`
+- **RU (`fonts_cyrillic`)**:
+  - `$ParagraphFont`, `$BoldParagraphFont`, `$TitleFont`, `$NumeralFont`, а также прямые переназначения `Euro Caps`, `Sintony`, `Telegrama Render` → **`Hypatia Sans Pro`**
+
+---
+
+## 4. Файлы шрифтов (`fonts_roman.gfx` и `fonts_cyrillic.gfx`)
+
+Обе шрифтовые библиотеки находятся внутри **`\global\global.ovl`** (`Win64\09\95b6ccd26144a6d2d9d2b64d410b361f8d19dd58`, 22 101 354 Б) как ресурсы `FGDK:GFx4:gfx` в сжатом формате Scaleform **CFX v27** (8-байтный заголовок `CFX` + версия `0x1B` + `uint32_le uncomp_size` + `zlib`-поток стандартного SWF):
+
+- **`fonts_roman.gfx`** (`hash=0x648cf40b`): 373 120 Б (CFX) → 757 768 Б (GFX / SWF)
+- **`fonts_cyrillic.gfx`** (`hash=0x6504b249`): 161 487 Б (CFX) → 323 592 Б (GFX / SWF)
+
+### Состав тегов `DefineFont3` и покрытие кириллицы (`U+0400–U+04FF`)
+
+| Архив | `DefineFont3` | Всего глифов | Кириллица | Покрытие |
+|---|---|---|---|---|
+| `fonts_roman` | `Telegrama Render` (`id=1`) | 116 | **0** | Только латиница |
+| `fonts_roman` | `Euro Caps` (`id=2`) | 283 | **24** | Только заглавные `ЁБГДЖЗИЙКЛОПУФЦЧШЩЪЫЬЭЮЯ` (нет `АВЕКМНОРСТХ` и ни одной строчной) |
+| `fonts_roman` | `Sintony Bold` (`id=3`) | 272 | **24** | Только заглавные `ЁБГДЖЗИЙКЛОПУФЦЧШЩЪЫЬЭЮЯ` |
+| `fonts_roman` | `Sintony` (`id=4`) | 272 | **24** | Только заглавные `ЁБГДЖЗИЙКЛОПУФЦЧШЩЪЫЬЭЮЯ` |
+| `fonts_roman` | `Arial` (`id=5`, `id=7`) | 2 137 | **207** | Полная кириллица (заглавные + строчные), но не привязана к UI-слотам |
+| `fonts_cyrillic` | `Hypatia Sans Pro` (`id=1`) | 1 060 | **135** | Полная кириллица + латиница |
+
+**Вывод:** при активной английской (или любой другой латинской) локали UI использует `Sintony`, `Euro Caps` и `Telegrama Render` из `fonts_roman.gfx`, в которых отсутствует строчная кириллица и треть заглавных букв, из-за чего кириллический текст рендерится заглушками-квадратами (`Missing glyph`).
+
+---
+
+## 5. Ограничения модификации файлов в установленном клиенте
+
+Несмотря на то, что форматы `FREA`, Cobra OVL v19 (`FRES`) и Scaleform `CFX`/`GFX` полностью разобраны:
+1. **Невозможно переподписать `FREA`**: первые 256 байт зашифрованы приватным ключом RSA-2048 Frontier; в клиенте хранится только публичный ключ (`0x145E66030`).
+2. **Контроль целостности `Win64\data.ovx`**: каждая строка `data.ovx` хранит 40-символьный SHA-1 имени файла и 128-символьный (512-битный) хеш **Keccak/SHA3-512** содержимого (`0x140A92780..0x140A9290C`). Проверка выполняется на старте и в фоне подсистемой `HackerChaff` / `HCOI` (`0x1428BAE60`: `stage=startup&file=data.ovx`, `stage=startup&file=%s`, `stage=background&file=%s`).
+3. Подмена `global.ovl` или `uk.ovl` на диске приведёт к ошибке валидации файлов в лаунчере/клиенте и несёт риск санкций в онлайн-игре.
+
+---
+
+## 6. Распакованные артефакты и скрипты
+
+Корень репозитория `ed-localization-fix`:
+
+- `unpack_elite_loc.py` — скрипт расшифровки `FREA` и извлечения `FGDK:Text:txt` из всех 6 языковых `.ovl`.
+- `extracted/` — извлечённые словари локализации (`ключ → UTF-8 текст`):
+  - `extracted/english_uk.json` (179 164 строки)
+  - `extracted/russian_ru.json` (178 945 строк)
+- `cyrillic-hook/` — исходники и конфиги прокси-DLL `XINPUT9_1_0.dll`.
+- Локальные (не коммитятся, в `.gitignore`):
+  - `ovl/` — расшифрованные `FRES` OVL-архивы (`global.ovl`, `english_uk.ovl`, `russian_ru.ovl`, и др.)
+  - `fonts/` — извлечённые `fonts_roman.*` / `fonts_cyrillic.*` (`.gfx`, `.swf`)
+  - `tools/`, `terminal.rdc` — портативный RenderDoc и захваченный кадр 3D-терминала
+
+---
+
+## 7. Детальный разбор `MainFonts` и Scaleform `FontLib` / `FontMap`
+
+### Структуры `ScaleformLanguageData` (`0x14453E910`)
+
+```c
+struct FontMapEntry {            // размер 0x18 байт
+    const char* alias;           // +0x00 (например, "$ParagraphFont", "$TitleFont")
+    const char* target;          // +0x08 (например, "Sintony", "Euro Caps", "Hypatia Sans Pro")
+    uint16_t    flags;           // +0x10 (GFx::FontMap::MapFontFlags: 0x0 = Normal/Original, 0x2 = Bold)
+    uint8_t     pad[6];
+};
+
+struct ScaleformLanguageData {
+    const char**  font_libs;     // +0x00 массив имён GFX-библиотек (из global.ovl)
+    uint32_t      num_font_libs; // +0x08 (1 для EN и RU)
+    uint32_t      pad0;
+    FontMapEntry* font_maps;     // +0x10 массив маппингов
+    uint32_t      num_font_maps; // +0x18 (4 для EN, 7 для RU)
+    uint32_t      pad1;
+};
+```
+
+### Точные таблицы из `uk.ovl` и `ru.ovl`
+
+- **`english_uk.ovl` (`num_font_libs = 1`, `num_font_maps = 4`)**:
+  - `font_libs[0]` = `"fonts_roman"`
+  - `font_maps`:
+    - `$ParagraphFont` → `"Sintony"` (`flags = 0x0`)
+    - `$BoldParagraphFont` → `"Sintony"` (`flags = 0x2`, Bold)
+    - `$TitleFont` → `"Euro Caps"` (`flags = 0x0`)
+    - `$NumeralFont` → `"Telegrama Render"` (`flags = 0x0`)
+- **`russian_ru.ovl` (`num_font_libs = 1`, `num_font_maps = 7`)**:
+  - `font_libs[0]` = `"fonts_cyrillic"`
+  - `font_maps`: `$ParagraphFont`, `$BoldParagraphFont`, `$TitleFont`, `$NumeralFont`, `Euro Caps`, `Sintony`, `Telegrama Render` → все на `"Hypatia Sans Pro"` (`flags = 0x0`)
+
+### Внутренние вызовы Scaleform GFx4
+
+1. **`RegisterScaleformLanguageData(ScaleformLanguageData* data)` (`0x14453E910`)**:
+   - Вызывается один раз из `LoadMainFonts` (`0x144568B50`, после `ResetFontLib` `0x140774940`).
+   - Цикл 1: для каждого `font_libs[i]` вызывает `AddFontLib(GetGFxManager(), font_libs[i])` (`0x140761500`).
+   - Цикл 2: для каждого `font_maps[i]` вызывает `MapFont(GetGFxManager(), alias, target, flags)` (`0x140761340`).
+2. **`AddFontLib(GFxManager* mgr, const char* name)` (`0x140761500`)**:
+   - Загружает `FGDK:GFx4:gfx` из `global.ovl` по имени (`0x1407707C0(mgr->loader /* +0x88 */, name, 0)`).
+   - Сохраняет объект в RB-дерево (`mgr + 0xA0`).
+   - Берёт `State_FontLib` (`edx = 0x14`) и регистрирует шрифты вызовом **`GFx::FontLib::AddFontsFrom(fontLib, movieDef, pin=true)`** (`0x140283AC0`).
+3. **`MapFont(GFxManager* mgr, const char* alias, const char* target, uint16_t flags)` (`0x140761340`)**:
+   - Дедуплицирует `alias` в массиве `mgr->mapped_fonts` (`+0xD8`, count `+0xD0`).
+   - Вызывает **`GFx::FontMap::MapFont(fontMap /* [loader+0x20] */, alias, target, flags, scaleFactor=1.0f, overridable=0.0f)`** (`0x14030BF40`).
+
+### Почему встроенный `Arial` не работает как fallback и какие есть варианты для кириллицы в EN UI
+
+`GFx::FontMap::MapFont` в Scaleform GFx4 работает строго **1-к-1** (один `alias` → один `target`-шрифт, без цепочки fallback-шрифтов по отсутствующим глифам), а `GFx::FontProvider` в клиенте не установлен (`"FontProvider not installed."`). Поэтому `Arial` (207 кириллических глифов) внутри `fonts_roman.gfx` никогда не подхватывается для слотов `$ParagraphFont` / `$TitleFont` / `$NumeralFont`.
+
+Отсюда два чистых рантайм-варианта (без модификации файлов на диске):
+1. **Быстрый вариант (нативные ассеты из `global.ovl`, без кастомных SWF):**
+   - На перехвате `0x14453E910` (`RegisterScaleformLanguageData`) при английской локали передать конфигурацию из `ru.ovl`: загрузить `AddFontLib(mgr, "fonts_cyrillic")` и замапить все слоты на `"Hypatia Sans Pro"`.
+   - Плюс: 0 внешних шрифтовых файлов, `Hypatia Sans Pro` содержит и полную латиницу (95), и полную кириллицу (135).
+   - Минус: английский UI будет рендериться шрифтом `Hypatia Sans Pro` вместо `Euro Caps` / `Sintony` / `Telegrama Render`.
+2. **Точный вариант (сохранить фирменные английские шрифты + добавить кириллицу):**
+   - Расширить `DefineFont3`-теги в `fonts_roman.swf` (`Euro Caps`, `Sintony`, `Sintony Bold`, `Telegrama Render`) недостающими кириллическими глифами и перепаковать в `CFX` v27.
+   - В рантайме подставить расширенный `fonts_roman.gfx` при загрузке библиотеки `0x140761500` / `0x140283AC0` (`GFx::FontLib::AddFontsFrom`).
+   - Плюс: латиница остаётся в оригинальных `Euro Caps` / `Sintony` / `Telegrama Render`, а кириллица отображается без квадратов.
+
+---
+
+## 8. Автономный C++ прокси-хук (`XINPUT9_1_0.dll`)
+
+Каталог: `cyrillic-hook/`
+
+- `xinput9_1_0.cpp` — исходный код прокси-DLL (**C++20**, только Win32 API, статический рантайм `/MT`, единственный статический импорт — `KERNEL32.dll`).
+- `xinput9_1_0.def` — экспорты с точными ординалами `System32\XINPUT9_1_0.dll` (`@2..@5`).
+- `build.bat` — сборка через MSVC x64 (`/std:c++20 /O2 /MT /LD /EHsc /W4`).
+- `pack_loc_bin.py` — утилита упаковки большого JSON-словаря локализации в быстрый бинарный формат `ed_loc_base.bin` (`EDLP` v1).
+- `ed_loc_patch.json` — активные точечные исправления ключей `FGDK:Text:txt`.
+- `ed_raw_patch.json` — точечные замены сырых/серверных строк в Scaleform `TextField`.
+- `XINPUT9_1_0.dll` — скомпилированная x64 DLL.
+
+### Состав перехватов (все 5 хуков работают по AOB/IAT без жёстких RVA)
+1. **`RegisterScaleformLanguageData`** (`0x14453E910`, однократный с авто-восстановлением пролога) — подменяет `ScaleformLanguageData` на русскую конфигурацию (`fonts_cyrillic` + 8 маппингов на `Hypatia Sans Pro`, включая `Sintony Bold`).
+2. **`GFx::FontManager::CreateFontHandle`** (`0x1402ABCF0`) — перенаправляет все текстовые запросы Scaleform (кроме иконочных/символьных шрифтов) на `Hypatia Sans Pro`.
+3. **`GFx::LoadProcess::AddFontDataResource`** (`0x140246E80`) — захватывает `Render::Font*` для `Hypatia Sans Pro` из `fonts_cyrillic.gfx` и подменяет встроенные `DefineFont2/3` (`Euro Caps`, `Sintony`, `Telegrama Render`, `Arial`) внутри отдельных `.gfx`-модулей.
+4. **`OverlayResourceDomain::Find`** (`0x1406F43A0`) — перехватывает:
+   - все запросы `:txt` (zero-allocation поиск в слоистом словаре `ed_loc_base.bin`/`ed_loc_base.json` + `ed_loc_patch.json`),
+   - ресурс `DefaultExtendedCharacterSet:kerning` (добавление `П` и `Ь`, правка кернинга кириллицы для 3D-текста).
+5. **`TextField::textSet` / `htmlTextSet`** (`0x1404A5B20` / `0x1404A6A00`, поиск через таблицу свойств в `.rdata`) — zero-allocation замена сырых/серверных строк из `ed_raw_patch.json`.
+6. **3D `TextMesh` (`d3d11.dll!D3D11CreateDevice` IAT → `ID3D11Device::CreateTexture2D` vtbl[5] + таблицы `0x145f9d2e0` / `0x145f9d3e0`)** — добавляет нативный глиф `Ь` в 3D-атласы `Euro Caps` (`1024×2048 BC4_UNORM`) и маппинг `Ь`/`ь` → `0xCB` → ячейка `85`.
+
+### Установка и удаление
+- **Установка:** скопировать `cyrillic-hook/XINPUT9_1_0.dll`, `cyrillic-hook/ed_loc_patch.json` и `cyrillic-hook/ed_raw_patch.json` (и при желании `ed_loc_base.bin`) в папку `elite-dangerous-odyssey-64/` рядом с `EliteDangerous64.exe`.
+- **Совместимость с локальным `d3d11.dll`:** полная — `XINPUT9_1_0.dll` не линкуется с `d3d11.dll`, перехватывает `D3D11CreateDevice` через IAT `EliteDangerous64.exe` и встаёт в цепочку `vtbl[5]` поверх уже созданного обёрткой девайса.
+- **Лог:** `ed_cyrillic_font.log` рядом с `XINPUT9_1_0.dll`.
+- **Удаление:** удалить `XINPUT9_1_0.dll`, `ed_loc_*.json`/`.bin`, `ed_raw_patch.json` и `ed_cyrillic_font.log` из папки игры.
+
+---
+
+## 9. Патч-система локализации (`LocArena`, C++20 zero-alloc, слои `ed_loc_base.bin` + `ed_loc_patch.json`)
+
+### Как движок резолвит `FGDK:Text:txt`
+Все вызовы локализации (включая Scaleform `0x14076E420`, диалоги `0x1401F2D63`, UI/Кодекс/миссии) добавляют суффикс `:txt` через дескриптор `[0x145F2D218]` и вызывают `AcquireResource` (`0x1406D5030`) → **`OverlayResourceDomain::Find`** (`0x1406F43A0`):
+- Сигнатура: `ResourceEntry* Find(void* domain, CobraString** namePtr, uint32_t hash)`
+- Возвращает `ResourceEntry*`, где `[entry + 8]` (`data_ptr`, младшие 2 бита — флаги статуса, `0` = загружено) указывает прямо в `STATIC`-пул на структуру `Text`:
+  ```c
+  struct Text {
+      uint32_t len;    // длина UTF-8 в байтах
+      char     utf8[]; // UTF-8 строка + '\0'
+  };
+  ```
+
+### Оптимизации под полный перевод (до 178 945+ строк)
+1. **Единая арена `LocArena` (8-байтное выравнивание):** все ключи и структуры `PatchedText` аллоцируются подряд в крупных чанках (1 МБ+) вместо сотен тысяч мелких `malloc`. Выравнивание по 8 байт гарантирует `data_ptr & 3 == 0`.
+2. **Zero-allocation поиск (`C++20` transparent lookup):** `g_LocPatches` использует `std::string_view` в качестве ключа (указывает прямо в `LocArena`) + `TransparentStrHash` / `TransparentStrEq`. При поиске в `Hook_OverlayResourceDomainFind` и `CallTextSetterWithPatch` выполняется **0 heap-аллокаций**.
+3. **Слоистая загрузка и бинарный формат `EDLP` v1:**
+   - Слой 1 (опционально): `ed_loc_base.bin` (заголовок `"EDLP"`, `uint32 version=1`, `uint32 count`, далее записи `uint16 keyLen`, `uint32 valLen`, `key`, `val` — грузит 178k строк за ~20–40 мс) или fallback `ed_loc_base.json`.
+   - Слой 2 (поверх): `ed_loc_patch.json` — переопределяет любые совпадающие ключи из базового слоя.
+   - Упаковка JSON → `.bin`: `python pack_loc_bin.py full_ru.json ed_loc_base.bin`.
+
+---
+
+## 10. Фикс квадратов на всех UI-экранах (`#01..#33`) и бага `Ь → Й` (`#04/#05`)
+
+### Найденные причины в `fonts_roman.gfx` и `russian_ru.ovl`
+1. **Причина `#04` (`НОСИТЕЛЙ-БАЗА`) и `#05` (`КОСМОВЕРФЙ`):**
+   - В словаре `russian_ru.json` обе строки правильные (`Носитель-база`, `Космоверфь`).
+   - В `fonts_roman.gfx` внутри `DefineFont3` для **`Euro Caps`** глифы `Й` (`U+0419`) и `Ь` (`U+042C`) имеют **идентичный 34-байтный контур** (буква `Ь` физически нарисована как `Й`!), а в `Sintony` и `Sintony Bold` оба глифа пустые (2 байта).
+   - В `fonts_cyrillic.gfx` (`Hypatia Sans Pro`) глифы `Й` (243 Б) и `Ь` (167 Б) полностью корректны.
+2. **Причина квадратов на отдельных экранах (`#01, #02, #06, #09–#16, #19, #21, #26, #29, #33`):**
+   - В `russian_ru.ovl` в таблице `FontMap` (7 записей) забыт **`Sintony Bold`** (присутствует в `global.ovl`) и не перехватываются локальные `DefineFont3`, зашитые прямо внутрь отдельных SWF-модулей UI (Station Services, Shipyard, Powerplay, Construction, On-foot Inventory, Tech Broker, Mining Rigs).
+
+### Решение (хук #3 в `XINPUT9_1_0.dll`)
+- В `g_CyrillicFontMaps` добавлен `"Sintony Bold" → "Hypatia Sans Pro"`.
+- Добавлен хук на **`GFx::FontManager::CreateFontHandle`** (`0x1402ABCF0`, уникальная AOB-сигнатура в `.text`, 15-байтный пролог):
+  - Любое обращение UI-экрана к текстовому шрифту (кроме иконочных/символьных шрифтов с `icon`/`symbol`/`glyph`/`wingding`/`webding`/`dingbat`/`button` в имени) перенаправляется на **`"Hypatia Sans Pro"`** ДО проверки локальных `DefineFont3` внутри SWF.
+  - В результате `CreateFontHandle` обходит сломанные локальные шрифты SWF-модулей (включая `Euro Caps` с багом `Ь → Й` и незамапленный `Sintony Bold`) и гарантированно берёт `Hypatia Sans Pro` из `FontLib` (`fonts_cyrillic.gfx`).
+  - Каждое уникальное имя запрошенного шрифта однократно логируется в `ed_cyrillic_font.log` (`[fontmgr] CreateFontHandle(...)`).
+
+---
+
+## 11. Перехват сырых/серверных строк (`ed_raw_patch.json` + хук `TextField::textSet` / `htmlTextSet`)
+
+Для строк, приходящих напрямую с сервера без ключа локализации (например, `"Mysterious Stranger"` в Inbox и `"Stronghold Carrier"` в Navigation):
+- При наличии файла **`ed_raw_patch.json`** рядом с `XINPUT9_1_0.dll` автоматически находятся AS3-сеттеры `TextField::textSet` (`0x1404A5B20`) и `TextField::htmlTextSet` (`0x1404A6A00`) через таблицу свойств `TextField` в `.rdata` (`0x144E193C0`, без жёстких RVA).
+- При точном совпадении UTF-8 строки (`ASStringNode`) подставляется временный стек-объект `AS3Value` / `ASStringNode` (`RefCount = 0x40000000`) с переведённой строкой из `ed_raw_patch.json`.
+- По умолчанию в `ed_raw_patch.json` добавлены:
+  - `"Mysterious Stranger"` → `"Таинственный Незнакомец"` (#22)
+  - `"Stronghold Carrier"` → `"Носитель-база"` (#23)
+
+---
+
+## 12. 3D-рендерер `TextMesh` (экраны терминалов Odyssey: `КОСМОВЕРФЬ` и кернинг)
+
+Захват кадра RenderDoc (`terminal.rdc`, портативный RenderDoc v1.47 в `tools/renderdoc/`) показал, что 3D-экраны ожидания терминалов конкорса (`[RWBS] MOTOMOTYA`, `КОСМОВЕРФЬ`, `УПРАВЛЕНИЕ КОРАБЛЕМ-НОСИТЕЛЕМ`) рисуются **не Scaleform**, а 3D-рендерером Cobra **`TextMesh`** (`TEXTCOLOUR` InputLayout, `ID3D11Device::CreateTexture2D` с 12 mip-уровнями).
+
+### Архитектура `TextMesh` (`EliteDangerous64.exe` 4.4.2.1)
+- **Шрифтовые атласы (2 текстуры `1024×2048`, `MipLevels = 12`, `DXGI_FORMAT_BC4_UNORM` = 80, сетка `8×16` ячеек по `128×128` px):**
+  - чистый `Euro Caps` (`tex#3481` в `terminal.rdc`) и поцарапанный `Euro Caps` (`tex#3449`).
+  - Все глифы в ячейках **выровнены по правому краю** (`maxX ≈ 124`, `rightPad ≈ 3–4` px).
+  - Кириллица занимает строки 8–10 (ячейки `64..84`: `Б Г Д Ё Ж З И Й К Л П У Ф Ц Ч Ш Щ Ы Э Ю Я`). **Ячейки `85..87` и `96..127` пустые** — глифы `Ь` и `Ъ` никогда не были нарисованы в атласах.
+- **Таблица UTF-8 → однобайтовый код (`0x145f9d3e0`, 128 слотов по 4 байта `{ uint16 utf8_be; uint8 mapped; uint8 pad; }`, счётчик `uint32` по `+0x300` = `0x145f9d6e0`, заполняется в `0x1427f89c0`, читается энкодером `0x142881240`):**
+  - Содержит 74 записи (кириллица `0xAE..0xC2` + латинские совпадения `А→A`, `В→B`, `Е→E`, `М→M`, `Н→H`, `О→O`, `Р→P`, `С→C`, `Т→T`, `Х→X`).
+  - Символы `Ь`/`ь` (`0xD0AC`/`0xD18C`) и `Ъ`/`ъ` пропущены, из-за чего энкодер падал в fallback-таблицу `0x145f9d5e0[0xD0]` → `0xB5` (`Й`).
+- **Таблица код → ячейка атласа (`0x145f9d2e0`, 256 байт, заполняется в `0x1427f1c60`, используется в `0x142820e80` и `0x142827aa0`):**
+  - Код `0xCB` свободен (`0xFF`).
+- **Кернинг (`DefaultExtendedCharacterSet:kerning`, загружается через `OverlayResourceDomain::Find` → `0x142812170`, читается в `GetKerning` `0x142841ee0`):**
+  - Структура ресурса: `float defaultKerning (-0.15f)`, `KerningEntry* entries (248)`, `uint32 entryCount`, `WidthEntry* widths (47)`, `uint32 widthCount`, `uint32 isExtended`.
+  - Так как глифы выровнены по правому краю, кернинг компенсирует левый пустой отступ (`leftPad = minX`).
+  - В стоковом ресурсе **отсутствует буква `П`** (отступ перед ней был `0.00` вместо `-0.17` → дыра `У ПРАВЛЕНИЕ`), а узкой букве **`Б`** (`leftPad = 70` px) задано `-0.10` вместо `-0.24` (→ дыра `КОРА БЛЕМ`).
+
+### Реализация фикса в `XINPUT9_1_0.dll`
+1. **Таблицы `TextMesh` (`PatchTextMeshTablesOnce`, вызывается лениво после CRT-инициализации EXE):**
+   - Адреса `0x145f9d2e0` и `0x145f9d3e0` находятся по уникальным AOB с RIP-смещениями.
+   - Записывается `charToCell[0xCB] = 85` и дописываются 2 записи в `utf8ToByte` (`0xD0AC → 0xCB`, `0xD18C → 0xCB`, счётчик `74 → 76`).
+2. **Инъекция нативного глифа `Ь` в BC4-атласы (`Hook_D3D11CreateDevice` IAT → `Hook_CreateTexture2D` vtbl[5]):**
+   - Проверка `1024×2048`, `DXGI_FORMAT_BC4_UNORM (80)`, `ArraySize == 1` + декодирование реального максимума пикселей (`Bc4BlockMaxPixel`, т.к. пустые чёрные BC4-блоки закодированы как `r0=255, r1=0` с индексами `1`):
+     - в ячейке `81` (`Ы`) оба вертикальных штриха (`bx+13` и `bx+28`) яркие (`>= 180`),
+     - в ячейке `85` пиксели пустые (`<= 16`).
+   - В ячейке `81` (`Ы`) часть `Ь` лежит строго на границе 4×4 BC4-блоков (`bx = 12..26`, правая граница `x = 104`), поэтому выполняется прямой `memcpy` BC4-блоков со сдвигом `+5` блоков (`bx = 17..31`, `maxX = 124`, идеально вправо) по mip-уровням `0..4` без перекодирования и с сохранением царапин на поцарапанном атласе.
+3. **Патч `DefaultExtendedCharacterSet:kerning` (в `Hook_OverlayResourceDomainFind`):**
+   - Копирует 248 записей в статический буфер `g_PatchedKerning`, добавляет **`П` (`-0.17f`)** и **`Ь` (`-0.24f`)** (`248 → 250`) и подправляет кернинг узких кириллических букв (`Б: -0.24`, `З: -0.23`, `К: -0.24`, `Ч: -0.22`, `Э: -0.21`, `Я: -0.21`).
+
+---
+
+## 13. Активные текстовые фиксы (`ed_loc_patch.json` и `ed_raw_patch.json`)
+
+- **`ed_loc_patch.json` (12 ключей):**
+  - 11 исправлений из Frontier Issue #84640 (`target_panel_drill_controls`, `target_panel_humanrecovery_controls`, `trade_cargo_panel_cap_label`, `info_frameshift_slowed_mass`, `info_merits_earned_short`, `mission_tipoff`, `operations_merccoins_weeklycap`, `operations_reward_merccoins_weeklycap`, `death_allowance`, `info_prejump_fuelstar_primary`, `mediumtransport01_ppjerome_tail1_name`),
+  - `module_category_experimentalweaponstabiliser` → `"Стабилизаторы оружия"` (фикс обрезки стоковой 39-символьной строки `"Стабилизаторы экспериментального оружия"` в заголовке карточки снаряжения).
+- **`ed_raw_patch.json` (2 строки):**
+  - `"Mysterious Stranger"` → `"Таинственный Незнакомец"`
+  - `"Stronghold Carrier"` → `"Носитель-база"`

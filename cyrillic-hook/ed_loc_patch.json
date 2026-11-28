@@ -1,0 +1,14 @@
+{
+  "target_panel_drill_controls": "Зажмите спуск для бурения, отпустите для подрыва",
+  "target_panel_humanrecovery_controls": "Зажмите для активации, отпустите для подтверждения",
+  "trade_cargo_panel_cap_label": "Вместимость:",
+  "info_frameshift_slowed_mass": "Помеха FSD: фактор грав. захвата $#factor:number;",
+  "info_merits_earned_short": "Получено поощрений: $#amount;",
+  "mission_tipoff": "Ценная наводка",
+  "operations_merccoins_weeklycap": "Недельный лимит: $#earnedThisWeek:number:separated=1;/$#weeklyCap:number:separated=1;",
+  "operations_reward_merccoins_weeklycap": "(недельный лимит)",
+  "death_allowance": "Лимит",
+  "info_prejump_fuelstar_primary": "Основная",
+  "mediumtransport01_ppjerome_tail1_name": "Знамя Джерома",
+  "module_category_experimentalweaponstabiliser": "Стабилизаторы оружия"
+}

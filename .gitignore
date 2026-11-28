@@ -1,0 +1,17 @@
+# Large / sensitive / game-asset local files
+*.rdc
+*.cap
+ovl/
+fonts/
+tools/
+
+# Build intermediates & logs
+cyrillic-hook/*.obj
+cyrillic-hook/*.exp
+cyrillic-hook/*.lib
+cyrillic-hook/*.pdb
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
