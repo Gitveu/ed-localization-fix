@@ -339,23 +339,37 @@ struct ScaleformLanguageData {
   - **`Sintony` (`id=4`, `$ParagraphFont`)**: оригинальная латиница + `Play Regular` (`scale=0.96`).
   - **`Hypatia Sans Pro` (`id=5`)**: безопасный fallback на базе `Sintony`.
 - **Важно про рантайм-подмену (`Hook_OverlayResourceDomainFind`):** деструктор `GFxMemoryFile` (`0x14076097A`) вызывает внутренний `Cobra::Free(ptr@+0x0)` после парсинга `fonts_cyrillic:gfx`. Поэтому указатель `ptr@+0x0` **нельзя** менять на буфер DLL — `ed_custom_fonts.gfx` (~126 КБ) копируется **`memcpy` in-place** поверх родного буфера Cobra (`161 487` Б) с обновлением только `size@+0x8`.
-- Переключатель в `F6`-оверлее: **`Шрифт EN-стиль (рестарт)`** (`custom_fonts=1` в `ed_loc_config.ini`).
+- Переключатель в `F6`-оверлее: **`Шрифт EN-стиль (рестарт)`** (`custom_fonts=0` по умолчанию в `ed_loc_config.ini`; при расхождении с активным состоянием показывается `(рестарт*)`, при отсутствии файла — `(нет файла)`).
 
 ---
 
-## 16. Переключение языка UI `RU ↔ EN` без перезапуска (`ed_loc_en.bin`)
+## 16. Переключение языка UI `RU ↔ EN` без перезапуска (`ed_loc_en.bin` / `ed_loc_ru.bin`)
 
-- Упакованный словарь английского клиента (`179 164` строк из `extracted/english_uk.json`, формат `EDLP` v1, ~19 МБ, создаётся через `python cyrillic-hook/pack_loc_bin.py extracted/english_uk.json cyrillic-hook/ed_loc_en.bin`).
-- В `F6`-оверлее строка **`Язык UI (релог): ‹ RU › / ‹ EN ›`** (`ui_lang_en=0/1`):
-  - Лениво загружает `ed_loc_en.bin` в отдельную арену `g_EnArena` / `g_EnPatches` при первом переключении на `EN`.
+- Симметричное переключение через упакованные словари формата `EDLP` v1:
+  - `ed_loc_en.bin` (`179 164` строк из `extracted/english_uk.json`, ~19 МБ) — для переключения `RU → EN` на RU-клиенте.
+  - `ed_loc_ru.bin` (`178 945` строк из `extracted/russian_ru.json`, ~26.8 МБ) — для переключения `EN → RU` на EN-клиенте (поверх накладываются `ed_loc_patch.json` и `ed_raw_patch.json`).
+- В `F6`-оверлее строка **`Язык UI (релог): ‹ RU › / ‹ EN ›`** (`ui_lang_en=0/1`, по умолчанию синхронизируется с языком клиента):
+  - Лениво загружает нужный `.bin` через общий `LoadEdlpPackLocked()` (`EnsureEnPackLoaded()` / `EnsureRuPackLoaded()`). При отсутствии нужного файла строка помечается `(нет .bin)`.
   - Мгновенно переписывает `ResourceEntry::data_ptr` у всех отслеженных `:txt`-ресурсов в `g_TrackedEntries`; после релога в Главное меню весь UI полностью перерисовывается на выбранном языке.
   - **Оптимизация горячего пути (`Hook_OverlayResourceDomainFind`):** быстрый путь проверки `g_TrackedEntries` использует `AcquireSRWLockShared` (параллельные чтения без блокировок) с `reserve(4096)` на старте и одноразовыми флагами `s_SwappedGfx` / `s_KerningDone`.
 
 ---
 
-## 17. Прочие фиксы (`Bill Turner / Alioth`, 3D `Ъ`, `ed_loc_patch.json`)
+## 17. Версионирование, диагностика, сопровождение и прочие фиксы
 
-- **Фикс инженера Bill Turner (`Hook_LookupEngineerField` `0x140E799A0`, AOB):** исправляет серверную подстановку локализованного названия родной системы (`"Алиот"` → `"Alioth"`, `"Сириус"` → `"Sirius"`, `"Ахенар"` → `"Achenar"`, `"Солнце"`/`"Сол"` → `"Sol"`), восстанавливая расчёт дистанции и кнопку карты галактики.
+- **Единая версия (`cyrillic-hook/version.h` + `version.rc`):**
+  - Встраивается в PE `VS_VERSION_INFO` (`XINPUT9_1_0.dll`), заголовок оверлея (`ED RU FIX v1.0.0`), шапку `ed_cyrillic_font.log` (вместе с git-хешем из `build.bat` и версией `EliteDangerous64.exe` из `RT_VERSION`), `config_version=1` в `ed_loc_config.ini` и имя архива `pack_release.ps1` (`ed-ru-fix-v<ver>-ed<game>.zip`).
+- **Диагностика и логи (`ed_cyrillic_font.log` / `ed_cyrillic_font.prev.log`):**
+  - Ротация на старте (`RotateLogFile()`), потокобезопасность (`g_LogLock` / `SRWLOCK`), лимит `512 КБ` за сессию (с пропуском `[CRASH]` сверх лимита).
+  - В шапке лога фиксируются соседние прокси-DLL (`LogColocatedProxyDlls()`: `d3d11.dll`, `dxgi.dll`, `d3d10.dll`, `d3d9.dll`, `version.dll`, `winmm.dll`, `opengl32.dll`, `dinput8.dll`, `ReShade64.dll` → `[init] Co-located proxy DLLs: ...`).
+  - Счётчик установленных хуков (`13/13`) всегда отображается в оверлее и в логе; при неполном совпадении AOB выводится красное предупреждение `⚠ Хуки: X/13 (нужно обновление!)`.
+  - Режим отлова непереведённых сырых строк (`debug_dump=1` в `ed_loc_config.ini`): уникальные непатченные ASCII-строки из `Hook_TextMeshEncode` и `TextField::textSet`/`htmlTextSet` дампируются в `ed_raw_dump.log`.
+- **Оверлей (`F6`) и жизненный цикл DLL:**
+  - Автодетект и выбор языка оверлея (`overlay_lang=0|1|2`, `Auto / RU / EN`), человекочитаемые имена хоткеев (`MapVirtualKeyW` + `GetKeyNameTextW`), возврат позиции в рабочую область монитора (`ClampOverlayToMonitor()`), безопасный `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
+- **Проверка патчей игры (`check_update.py` + `unpack_elite_loc.py`):**
+  - `unpack_elite_loc.py` ищет RSA-2048 ключ по ASN.1 DER-сигнатуре без жёсткого `VA` и валидирует его на `FREA → FRES`.
+  - `check_update.py` распаковывает свежие словари `EN`/`RU`, пересобирает `ed_loc_en.bin` / `ed_loc_ru.bin` и аудитит `ed_loc_patch.json` (исправлено Frontier / удалено / изменился сток).
+- **Фикс инженера Bill Turner (`Hook_LookupEngineerField` `0x140E799A0`, AOB):** исправляет серверную подстановку локализованного названия родной системы (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) и логирует любые другие не-ASCII `Homeworld`.
 - **3D `TextMesh` нативная `Ъ`:** расширены таблицы (`74 → 78`, `0xCC → ячейка 86`), кернинг (`248 → 251`, `Ъ: -0.17f`) и синтез глифа `Ъ` из `Ь` + верхняя перекладина в `Hook_CreateTexture2D` с 2×2 box-фильтрацией mip-уровней `1..5`.
 - **`ed_loc_patch.json` (80 ключей):** Issue #84640, недостающие субтитры костюма Odyssey (`v01_suitfeedback_*`), `commonui_high/medium/low/depleted/buyarx/purchase/search`, унификация `Флотоносец`, восстановление `Lynx Highliner`, фикс дубля `location_system_name` (`"$#name;"`), единицы дистанции в `$TitleFont` (`св.с`, `ксв.с`, `а.е.`, `св.л.`, `ксв.л.`), `Чат голосового канала`, `Сверн.` и сокращение длинных модулей `Mk II`.
 - **Crash-логгер (`CrashVehHandler`):** `AddVectoredExceptionHandler` в `XINPUT9_1_0.dll` логирует фатальные исключения (`0xC0000005` и др.) с `module+RVA`, регистрами и 16 фреймами `CaptureStackBackTrace` в `ed_cyrillic_font.log`.

@@ -4,7 +4,9 @@
 ovl/
 fonts/
 tools/
-cyrillic-hook/ed_loc_en.bin
+dist/
+unpack_elite_loc.py
+check_update.py
 cyrillic-hook/ed_loc_base.bin
 
 # Build intermediates & logs
@@ -12,6 +14,7 @@ cyrillic-hook/*.obj
 cyrillic-hook/*.exp
 cyrillic-hook/*.lib
 cyrillic-hook/*.pdb
+cyrillic-hook/*.res
 *.log
 
 # Python cache

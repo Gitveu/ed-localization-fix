@@ -1,0 +1,48 @@
+name: Build Hook
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cyrillic-hook/**'
+  pull_request:
+    paths:
+      - 'cyrillic-hook/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate JSON patches
+        run: python cyrillic-hook/validate_patches.py
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build XINPUT9_1_0.dll
+        shell: cmd
+        run: |
+          cd cyrillic-hook
+          build.bat
+
+      - name: Package release zip
+        shell: pwsh
+        run: ./cyrillic-hook/pack_release.ps1 -Zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ed-ru-fix-build
+          path: dist/*.zip
+          retention-days: 14

@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "version.h"
 
 // ============================================================================
 // ScaleformLanguageData layout (EliteDangerous64.exe 4.4.2.1)
@@ -122,18 +123,68 @@ static bool GetSiblingPath(const wchar_t* filename, wchar_t outPath[MAX_PATH]) {
     return true;
 }
 
-static void LogMsg(const char* fmt, ...) {
-    wchar_t path[MAX_PATH] = {};
-    if (!GetSiblingPath(L"ed_cyrillic_font.log", path)) return;
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"a") == 0 && f) {
-        va_list ap;
-        va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
-        va_end(ap);
-        fprintf(f, "\n");
-        fclose(f);
+static SRWLOCK g_LogLock         = SRWLOCK_INIT;
+static size_t  g_LogBytesWritten = 0;
+static bool    g_LogCapNoted     = false;
+static constexpr size_t kLogMaxBytes = 512 * 1024;
+
+static void RotateLogFile() {
+    wchar_t curPath[MAX_PATH]  = {};
+    wchar_t prevPath[MAX_PATH] = {};
+    if (!GetSiblingPath(L"ed_cyrillic_font.log", curPath) ||
+        !GetSiblingPath(L"ed_cyrillic_font.prev.log", prevPath)) {
+        return;
     }
+    AcquireSRWLockExclusive(&g_LogLock);
+    MoveFileExW(curPath, prevPath, MOVEFILE_REPLACE_EXISTING);
+    g_LogBytesWritten = 0;
+    g_LogCapNoted     = false;
+    ReleaseSRWLockExclusive(&g_LogLock);
+}
+
+static void LogMsg(const char* fmt, ...) {
+    if (!fmt) return;
+    const bool isCrash = (strncmp(fmt, "[CRASH]", 7) == 0);
+
+    bool locked = false;
+    if (isCrash) {
+        locked = (TryAcquireSRWLockExclusive(&g_LogLock) != 0);
+    } else {
+        AcquireSRWLockExclusive(&g_LogLock);
+        locked = true;
+    }
+
+    if (!isCrash && g_LogBytesWritten >= kLogMaxBytes) {
+        if (!g_LogCapNoted) {
+            g_LogCapNoted = true;
+            wchar_t path[MAX_PATH] = {};
+            if (GetSiblingPath(L"ed_cyrillic_font.log", path)) {
+                FILE* f = nullptr;
+                if (_wfopen_s(&f, path, L"a") == 0 && f) {
+                    fputs("[log] Session log cap (512 KB) reached; suppressing further non-crash messages.\n", f);
+                    fclose(f);
+                }
+            }
+        }
+        if (locked) ReleaseSRWLockExclusive(&g_LogLock);
+        return;
+    }
+
+    wchar_t path[MAX_PATH] = {};
+    if (GetSiblingPath(L"ed_cyrillic_font.log", path)) {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path, L"a") == 0 && f) {
+            va_list ap;
+            va_start(ap, fmt);
+            int n = vfprintf(f, fmt, ap);
+            va_end(ap);
+            fputc('\n', f);
+            fclose(f);
+            if (n > 0) g_LogBytesWritten += static_cast<size_t>(n) + 1;
+        }
+    }
+
+    if (locked) ReleaseSRWLockExclusive(&g_LogLock);
 }
 
 // ============================================================================
@@ -217,31 +268,57 @@ private:
 
 static LocArena g_LocArena;
 static LocArena g_EnArena;
+static LocArena g_RuArena;
 static SRWLOCK  g_PatchDataLock = SRWLOCK_INIT;
 static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_LocPatches;
 static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_EnPatches;
+static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_RuPatches;
 static std::unordered_map<std::string, std::string, TransparentStrHash, TransparentStrEq>       g_RawPatches;
 static volatile LONG g_EnPackLoaded = 0;
+static volatile LONG g_RuPackLoaded = 0;
 
-// Custom EN-style Cyrillic font pack (ed_custom_fonts.gfx)
+// Custom EN-style Cyrillic font pack (ed_custom_fonts.gfx) & optional file availability
 static std::vector<uint8_t> g_CustomFontGfxBytes;
-static bool                 g_CustomFontsActive = false;
+static bool                 g_CustomFontsActive  = false;
+static bool                 g_HasCustomFontsFile = false;
+static bool                 g_HasEnPackFile      = false;
+static bool                 g_HasRuPackFile      = false;
+
+static bool SiblingFileExists(const wchar_t* filename) {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(filename, path)) return false;
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static void RefreshAvailableFiles() {
+    g_HasCustomFontsFile = SiblingFileExists(L"ed_custom_fonts.gfx");
+    g_HasEnPackFile      = SiblingFileExists(L"ed_loc_en.bin");
+    g_HasRuPackFile      = SiblingFileExists(L"ed_loc_ru.bin");
+}
 
 // Runtime toggles & auto-RU client detection (persisted in ed_loc_config.ini)
-static volatile LONG g_ClientIsRussian = -1; // -1=unknown, 0=non-RU, 1=RU
-static volatile LONG g_CfgEnableLoc    = 1;  // :txt localization patch
-static volatile LONG g_CfgEnableRaw    = 1;  // 3D TextMesh + AS3 TextField raw patch
-static volatile LONG g_CfgAutoRuOnly   = 1;  // auto-disable RU text patches on non-RU client
-static volatile LONG g_CfgClampFov     = 1;  // curved-edge depth compensation for high FOV (keeps world FOV intact)
-static volatile LONG g_CfgUiLangEn     = 0;  // 0=RU (default), 1=EN (live swap via ed_loc_en.bin)
-static volatile LONG g_CfgCustomFonts  = 1;  // 1=use ed_custom_fonts.gfx (Telegrama+EuroCaps+Play/Jura) if present
-static float         g_UiCurveDeltaZ   = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
+static volatile LONG g_ClientIsRussian   = -1; // -1=unknown, 0=non-RU, 1=RU
+static volatile LONG g_CfgEnableLoc      = 1;  // :txt localization patch
+static volatile LONG g_CfgEnableRaw      = 1;  // 3D TextMesh + AS3 TextField raw patch
+static volatile LONG g_CfgAutoRuOnly     = 1;  // auto-disable RU text patches on non-RU client
+static volatile LONG g_CfgClampFov       = 1;  // curved-edge depth compensation for high FOV (keeps world FOV intact)
+static volatile LONG g_CfgUiLangEn       = 0;  // 0=RU, 1=EN (auto-matched to client unless explicit)
+static bool          g_CfgUiLangExplicit = false;
+static volatile LONG g_CfgCustomFonts    = 0;  // 0=off (Hypatia Sans Pro fallback), 1=use ed_custom_fonts.gfx (Telegrama+EuroCaps+Play/Jura) if present
+static volatile LONG g_CfgOverlayLang    = 0;  // 0=Auto (client/OS lang), 1=RU, 2=EN
+static volatile LONG g_CfgDebugDump      = 0;  // 1=dump unique unpatched ASCII raw/3D strings to ed_raw_dump.log
+static float         g_UiCurveDeltaZ     = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
 static volatile LONG g_OverlayVisible  = 0; // starts hidden; press F6 to open (captures input exclusively)
 static int           g_OverlayX        = 16;
 static int           g_OverlayY        = 16;
-static int           g_OverlayHotkeyVk = VK_F6; // default F6 (configurable via hotkey_vk in ed_loc_config.ini)
-static HWND          g_OverlayHwnd     = nullptr;
-static HWND          g_GameHwnd        = nullptr;
+static int           g_OverlayHotkeyVk     = VK_F6; // default F6 (configurable via hotkey_vk in ed_loc_config.ini)
+static int           g_LoadedConfigVersion = 0;     // 0=legacy/absent, ED_FIX_CFG_VER=current
+static volatile LONG g_HooksInstalled      = 0;
+static constexpr LONG kHooksTotal          = 13;
+static HWND          g_OverlayHwnd         = nullptr;
+static HANDLE        g_OverlayThread       = nullptr;
+static HWND          g_GameHwnd            = nullptr;
 
 struct TrackedLocEntry {
     uint64_t    origPtr = 0;
@@ -253,15 +330,25 @@ static std::unordered_map<ResourceEntry*, TrackedLocEntry> g_TrackedEntries;
 static bool IsLocActive() {
     if (g_CfgUiLangEn) return false;
     if (!g_CfgEnableLoc) return false;
-    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
+    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0 && !g_CfgUiLangExplicit) return false;
     return true;
 }
 
 static bool IsRawActive() {
     if (g_CfgUiLangEn) return false;
     if (!g_CfgEnableRaw) return false;
-    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
+    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0 && !g_CfgUiLangExplicit) return false;
     return true;
+}
+
+static bool IsOverlayRussian() {
+    const LONG mode = g_CfgOverlayLang;
+    if (mode == 1) return true;
+    if (mode == 2) return false;
+    const LONG isRu = g_ClientIsRussian;
+    if (isRu == 1) return true;
+    if (isRu == 0) return false;
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
 }
 
 static void SaveOverlayConfig() {
@@ -269,6 +356,7 @@ static void SaveOverlayConfig() {
     if (!GetSiblingPath(L"ed_loc_config.ini", path)) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"wb") == 0 && f) {
+        fprintf(f, "config_version=%d\n", ED_FIX_CFG_VER);
         fprintf(f, "enable_loc=%ld\n", g_CfgEnableLoc);
         fprintf(f, "enable_raw=%ld\n", g_CfgEnableRaw);
         fprintf(f, "auto_ru_only=%ld\n", g_CfgAutoRuOnly);
@@ -276,6 +364,8 @@ static void SaveOverlayConfig() {
         fprintf(f, "ui_fov_curve=%.3f\n", g_UiCurveDeltaZ);
         fprintf(f, "ui_lang_en=%ld\n", g_CfgUiLangEn);
         fprintf(f, "custom_fonts=%ld\n", g_CfgCustomFonts);
+        fprintf(f, "overlay_lang=%ld\n", g_CfgOverlayLang);
+        fprintf(f, "debug_dump=%ld\n", g_CfgDebugDump);
         fprintf(f, "overlay_x=%d\n", g_OverlayX);
         fprintf(f, "overlay_y=%d\n", g_OverlayY);
         fprintf(f, "hotkey_vk=%d\n", g_OverlayHotkeyVk);
@@ -292,13 +382,22 @@ static void LoadOverlayConfig() {
     while (fgets(line, sizeof(line), f)) {
         int v = 0;
         float fv = 0.0f;
-        if (sscanf_s(line, "enable_loc=%d", &v) == 1) g_CfgEnableLoc = v ? 1 : 0;
+        char sv[16] = {};
+        if (sscanf_s(line, "config_version=%d", &v) == 1) g_LoadedConfigVersion = v;
+        else if (sscanf_s(line, "enable_loc=%d", &v) == 1) g_CfgEnableLoc = v ? 1 : 0;
         else if (sscanf_s(line, "enable_raw=%d", &v) == 1) g_CfgEnableRaw = v ? 1 : 0;
         else if (sscanf_s(line, "auto_ru_only=%d", &v) == 1) g_CfgAutoRuOnly = v ? 1 : 0;
         else if (sscanf_s(line, "ui_fov_fix=%d", &v) == 1) g_CfgClampFov = v ? 1 : 0;
         else if (sscanf_s(line, "ui_fov_curve=%f", &fv) == 1 && fv >= 0.0f && fv <= 0.6f) g_UiCurveDeltaZ = fv;
-        else if (sscanf_s(line, "ui_lang_en=%d", &v) == 1) g_CfgUiLangEn = v ? 1 : 0;
+        else if (sscanf_s(line, "ui_lang_en=%d", &v) == 1) { g_CfgUiLangEn = v ? 1 : 0; g_CfgUiLangExplicit = true; }
         else if (sscanf_s(line, "custom_fonts=%d", &v) == 1) g_CfgCustomFonts = v ? 1 : 0;
+        else if (sscanf_s(line, "overlay_lang=%d", &v) == 1 && v >= 0 && v <= 2) g_CfgOverlayLang = v;
+        else if (sscanf_s(line, "overlay_lang=%15s", sv, static_cast<unsigned>(sizeof(sv))) == 1) {
+            if (_stricmp(sv, "auto") == 0) g_CfgOverlayLang = 0;
+            else if (_stricmp(sv, "ru") == 0) g_CfgOverlayLang = 1;
+            else if (_stricmp(sv, "en") == 0) g_CfgOverlayLang = 2;
+        }
+        else if (sscanf_s(line, "debug_dump=%d", &v) == 1) g_CfgDebugDump = v ? 1 : 0;
         else if (sscanf_s(line, "overlay_x=%d", &v) == 1) g_OverlayX = v;
         else if (sscanf_s(line, "overlay_y=%d", &v) == 1) g_OverlayY = v;
         else if (sscanf_s(line, "hotkey_vk=%d", &v) == 1 && v >= 8 && v <= 254) g_OverlayHotkeyVk = v;
@@ -307,22 +406,42 @@ static void LoadOverlayConfig() {
 }
 
 static bool EnsureEnPackLoaded();
+static bool EnsureRuPackLoaded();
 
 static void ApplyLocActiveState() {
-    const bool enMode = (g_CfgUiLangEn != 0);
-    if (enMode) EnsureEnPackLoaded();
+    const bool enMode     = (g_CfgUiLangEn != 0);
+    const bool isRuClient = (g_ClientIsRussian != 0);
+    const bool needEnPack = (enMode && isRuClient);
+    const bool needRuPack = (!enMode && !isRuClient);
+    if (needEnPack) EnsureEnPackLoaded();
+    if (needRuPack) EnsureRuPackLoaded();
     const bool active = IsLocActive();
     AcquireSRWLockShared(&g_PatchDataLock);
     AcquireSRWLockShared(&g_TrackedLock);
     for (const auto& kv : g_TrackedEntries) {
         ResourceEntry* entry = kv.first;
         uint64_t targetPtr = kv.second.origPtr;
-        if (enMode) {
+        if (needEnPack) {
             auto it = g_EnPatches.find(std::string_view(kv.second.key));
             if (it != g_EnPatches.end()) {
                 targetPtr = reinterpret_cast<uint64_t>(it->second);
             }
-        } else if (active) {
+        } else if (needRuPack) {
+            bool found = false;
+            if (active) {
+                auto it = g_LocPatches.find(std::string_view(kv.second.key));
+                if (it != g_LocPatches.end()) {
+                    targetPtr = reinterpret_cast<uint64_t>(it->second);
+                    found = true;
+                }
+            }
+            if (!found) {
+                auto it = g_RuPatches.find(std::string_view(kv.second.key));
+                if (it != g_RuPatches.end()) {
+                    targetPtr = reinterpret_cast<uint64_t>(it->second);
+                }
+            }
+        } else if (!enMode && active) {
             auto it = g_LocPatches.find(std::string_view(kv.second.key));
             if (it != g_LocPatches.end()) {
                 targetPtr = reinterpret_cast<uint64_t>(it->second);
@@ -538,63 +657,79 @@ static bool LoadLocBinaryFile(const wchar_t* filename) {
     return true;
 }
 
+static bool LoadEdlpPackLocked(
+    const wchar_t* filename,
+    LocArena& arena,
+    std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq>& outMap,
+    const char* logTag) {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(filename, path)) return false;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return false;
+
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz >= 12) {
+        std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+        if (fread(buf.data(), 1, buf.size(), f) == buf.size() &&
+            memcmp(buf.data(), "EDLP", 4) == 0) {
+            uint32_t version = 0, count = 0;
+            memcpy(&version, buf.data() + 4, 4);
+            memcpy(&count, buf.data() + 8, 4);
+            if (version == 1) {
+                outMap.reserve(count + 64);
+                arena.ReserveHint(buf.size() + static_cast<size_t>(count) * 16);
+                size_t pos = 12;
+                size_t loaded = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (pos + 6 > buf.size()) break;
+                    uint16_t kLen = 0;
+                    uint32_t vLen = 0;
+                    memcpy(&kLen, buf.data() + pos, 2);
+                    memcpy(&vLen, buf.data() + pos + 2, 4);
+                    pos += 6;
+                    if (pos + kLen + vLen > buf.size()) break;
+                    const char* kPtr = reinterpret_cast<const char*>(buf.data() + pos);
+                    const char* vPtr = reinterpret_cast<const char*>(buf.data() + pos + kLen);
+                    pos += static_cast<size_t>(kLen) + static_cast<size_t>(vLen);
+                    auto* pt = arena.AllocPatchedText(vPtr, vLen);
+                    if (pt) {
+                        std::string_view interned = arena.InternKey(kPtr, kLen);
+                        if (!interned.empty()) {
+                            outMap.emplace(interned, pt);
+                            ++loaded;
+                        }
+                    }
+                }
+                LogMsg("[%s] Loaded %zu UI strings from %ls", logTag, loaded, filename);
+            }
+        }
+    }
+    fclose(f);
+    return !outMap.empty();
+}
+
 static bool EnsureEnPackLoaded() {
     if (g_EnPackLoaded) return !g_EnPatches.empty();
     AcquireSRWLockExclusive(&g_PatchDataLock);
-    if (g_EnPackLoaded) {
-        bool ok = !g_EnPatches.empty();
-        ReleaseSRWLockExclusive(&g_PatchDataLock);
-        return ok;
+    if (!g_EnPackLoaded) {
+        LoadEdlpPackLocked(L"ed_loc_en.bin", g_EnArena, g_EnPatches, "loc-en");
+        InterlockedExchange(&g_EnPackLoaded, 1);
     }
-
-    wchar_t path[MAX_PATH] = {};
-    if (GetSiblingPath(L"ed_loc_en.bin", path)) {
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, path, L"rb") == 0 && f) {
-            fseek(f, 0, SEEK_END);
-            long fsz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (fsz >= 12) {
-                std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-                if (fread(buf.data(), 1, buf.size(), f) == buf.size() &&
-                    memcmp(buf.data(), "EDLP", 4) == 0) {
-                    uint32_t version = 0, count = 0;
-                    memcpy(&version, buf.data() + 4, 4);
-                    memcpy(&count, buf.data() + 8, 4);
-                    if (version == 1) {
-                        g_EnPatches.reserve(count + 64);
-                        g_EnArena.ReserveHint(buf.size() + static_cast<size_t>(count) * 16);
-                        size_t pos = 12;
-                        size_t loaded = 0;
-                        for (uint32_t i = 0; i < count; ++i) {
-                            if (pos + 6 > buf.size()) break;
-                            uint16_t kLen = 0;
-                            uint32_t vLen = 0;
-                            memcpy(&kLen, buf.data() + pos, 2);
-                            memcpy(&vLen, buf.data() + pos + 2, 4);
-                            pos += 6;
-                            if (pos + kLen + vLen > buf.size()) break;
-                            const char* kPtr = reinterpret_cast<const char*>(buf.data() + pos);
-                            const char* vPtr = reinterpret_cast<const char*>(buf.data() + pos + kLen);
-                            pos += static_cast<size_t>(kLen) + static_cast<size_t>(vLen);
-                            auto* pt = g_EnArena.AllocPatchedText(vPtr, vLen);
-                            if (pt) {
-                                std::string_view interned = g_EnArena.InternKey(kPtr, kLen);
-                                if (!interned.empty()) {
-                                    g_EnPatches.emplace(interned, pt);
-                                    ++loaded;
-                                }
-                            }
-                        }
-                        LogMsg("[loc-en] Loaded %zu English UI strings from ed_loc_en.bin", loaded);
-                    }
-                }
-            }
-            fclose(f);
-        }
-    }
-    InterlockedExchange(&g_EnPackLoaded, 1);
     bool ok = !g_EnPatches.empty();
+    ReleaseSRWLockExclusive(&g_PatchDataLock);
+    return ok;
+}
+
+static bool EnsureRuPackLoaded() {
+    if (g_RuPackLoaded) return !g_RuPatches.empty();
+    AcquireSRWLockExclusive(&g_PatchDataLock);
+    if (!g_RuPackLoaded) {
+        LoadEdlpPackLocked(L"ed_loc_ru.bin", g_RuArena, g_RuPatches, "loc-ru");
+        InterlockedExchange(&g_RuPackLoaded, 1);
+    }
+    bool ok = !g_RuPatches.empty();
     ReleaseSRWLockExclusive(&g_PatchDataLock);
     return ok;
 }
@@ -825,6 +960,9 @@ static void __fastcall Hook_RegisterScaleformLanguageData(ScaleformLanguageData*
                               : "<null>";
     const bool isRu = (_stricmp(origLib, "fonts_cyrillic") == 0);
     InterlockedExchange(&g_ClientIsRussian, isRu ? 1 : 0);
+    if (!g_CfgUiLangExplicit) {
+        InterlockedExchange(&g_CfgUiLangEn, isRu ? 0 : 1);
+    }
 
     if (g_CustomFontsActive) {
         LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s) -> ed_custom_fonts.gfx (Euro Caps + Telegrama Render + Sintony/Play)",
@@ -1018,6 +1156,50 @@ static Detour15         g_TextMeshEncodeDetour;
 static TextMeshEncodeFn g_OrigTextMeshEncode = nullptr;
 static SRWLOCK          g_SeenTmStrLock = SRWLOCK_INIT;
 static std::unordered_set<std::string> g_SeenTmStr;
+static SRWLOCK          g_RawDumpLock   = SRWLOCK_INIT;
+static std::unordered_set<std::string> g_RawDumpSeen;
+
+static void DumpUnpatchedRawString(const char* srcTag, std::string_view sv) {
+    if (!g_CfgDebugDump) return;
+    if (sv.size() < 3 || sv.size() > 200) return;
+    if (sv[0] == '<') return;
+    size_t letters = 0;
+    for (char ch : sv) {
+        unsigned char u = static_cast<unsigned char>(ch);
+        if (u >= 0x80) return; // already non-ASCII (e.g. Cyrillic)
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) ++letters;
+    }
+    if (letters < 2) return;
+
+    std::string key;
+    key.reserve(sv.size() + 12);
+    key.append(srcTag);
+    key.push_back(':');
+    key.append(sv);
+
+    bool isNew = false;
+    AcquireSRWLockExclusive(&g_RawDumpLock);
+    if (g_RawDumpSeen.size() < 2048) {
+        isNew = g_RawDumpSeen.emplace(std::move(key)).second;
+    }
+    ReleaseSRWLockExclusive(&g_RawDumpLock);
+    if (!isNew) return;
+
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(L"ed_raw_dump.log", path)) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"a") == 0 && f) {
+        fprintf(f, "[%s] ", srcTag);
+        for (char ch : sv) {
+            if (ch == '\r') fputs("\\r", f);
+            else if (ch == '\n') fputs("\\n", f);
+            else if (ch == '\t') fputs("\\t", f);
+            else fputc(ch, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    }
+}
 
 static CobraString** __fastcall Hook_TextMeshEncode(CobraString** outStr, CobraString** inStr) {
     if (inStr && *inStr && IsRawActive()) {
@@ -1049,6 +1231,7 @@ static CobraString** __fastcall Hook_TextMeshEncode(CobraString** outStr, CobraS
                     matchedVal = it->second;
                     found = true;
                 } else {
+                    if (g_CfgDebugDump) DumpUnpatchedRawString("textmesh", sv);
                     std::string_view up(hasLower ? upperBuf : sv.data(), sv.size());
                     if (up.find("PHASE") != std::string_view::npos ||
                         up.find("JUMP") != std::string_view::npos ||
@@ -1495,15 +1678,29 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
         keyBuf[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 0x20) : ch;
     }
 
-    const bool enMode = (g_CfgUiLangEn != 0);
-    if (enMode && !g_EnPackLoaded) EnsureEnPackLoaded();
+    const bool enMode     = (g_CfgUiLangEn != 0);
+    const bool isRuClient = (g_ClientIsRussian != 0);
+    const bool needEnPack = (enMode && isRuClient);
+    const bool needRuPack = (!enMode && !isRuClient);
+    if (needEnPack && !g_EnPackLoaded) EnsureEnPackLoaded();
+    if (needRuPack && !g_RuPackLoaded) EnsureRuPackLoaded();
 
+    const bool locActive = IsLocActive();
     AcquireSRWLockShared(&g_PatchDataLock);
     PatchedText* pt = nullptr;
-    if (enMode) {
+    if (needEnPack) {
         auto it = g_EnPatches.find(std::string_view(keyBuf, keyLen));
         if (it != g_EnPatches.end()) pt = it->second;
-    } else {
+    } else if (needRuPack) {
+        if (locActive) {
+            auto it = g_LocPatches.find(std::string_view(keyBuf, keyLen));
+            if (it != g_LocPatches.end()) pt = it->second;
+        }
+        if (!pt) {
+            auto it = g_RuPatches.find(std::string_view(keyBuf, keyLen));
+            if (it != g_RuPatches.end()) pt = it->second;
+        }
+    } else if (!enMode && locActive) {
         auto it = g_LocPatches.find(std::string_view(keyBuf, keyLen));
         if (it != g_LocPatches.end()) pt = it->second;
     }
@@ -1524,7 +1721,7 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
         ReleaseSRWLockExclusive(&g_TrackedLock);
     }
 
-    if (pt && (enMode || IsLocActive())) {
+    if (pt) {
         uint64_t newPtr = reinterpret_cast<uint64_t>(pt);
         if (rawPtr != newPtr) {
             InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
@@ -1761,6 +1958,8 @@ static void CallTextSetterWithPatch(
             fakeVal.VStr     = &fakeNode;
             origFn(a1, a2, a3, a4, a5, &fakeVal);
             return;
+        } else if (g_CfgDebugDump) {
+            DumpUnpatchedRawString("textfield", std::string_view(val->VStr->pData, val->VStr->Size));
         }
     }
     origFn(a1, a2, a3, a4, a5, val);
@@ -1982,14 +2181,23 @@ static uint8_t* __fastcall Hook_LookupEngineerField(void* map, const char* key) 
                 { "\xD0\x90\xD1\x85\xD0\xB5\xD0\xBD\xD0\xB0\xD1\x80", 12, "Achenar", 7 }, // Ахенар
                 { "\xD0\xA1\xD0\xBE\xD0\xBB\xD0\xBD\xD1\x86\xD0\xB5", 12, "Sol",     3 }, // Солнце
                 { "\xD0\xA1\xD0\xBE\xD0\xBB",                         6,  "Sol",     3 }, // Сол
+                { "\xD0\x9A\xD0\xBE\xD0\xBB\xD0\xBE\xD0\xBD\xD0\xB8\xD1\x8F", 14, "Colonia", 7 }, // Колония
+                { "\xD0\x92\xD0\xB5\xD0\xB3\xD0\xB0",                         8,  "Vega",    4 }, // Вега
+                { "\xD0\x9F\xD1\x80\xD0\xBE\xD1\x86\xD0\xB8\xD0\xBE\xD0\xBD", 14, "Procyon", 7 }, // Процион
+                { "\xD0\x90\xD0\xBB\xD1\x8C\xD1\x82\xD0\xB0\xD0\xB8\xD1\x80", 14, "Altair",  6 }, // Альтаир
             };
+            bool fixed = false;
             for (const auto& f : kSysFixes) {
                 if (s->len == f.ruLen && memcmp(s->chars, f.ru, f.ruLen) == 0) {
                     memcpy(s->chars, f.en, f.enLen + 1);
                     s->len = f.enLen;
                     LogMsg("[engineer] Fixed Homeworld: '%s' -> '%s'", f.ru, f.en);
+                    fixed = true;
                     break;
                 }
+            }
+            if (!fixed && static_cast<unsigned char>(s->chars[0]) >= 0x80) {
+                LogMsg("[engineer] Unmapped non-ASCII Homeworld: '%.*s'", static_cast<int>(s->len), s->chars);
             }
         }
     }
@@ -2001,6 +2209,7 @@ static uint8_t* __fastcall Hook_LookupEngineerField(void* map, const char* key) 
 // auto-RU client detection, hot-reload JSON, saved in ed_loc_config.ini)
 // ============================================================================
 static void ReloadAllPatches() {
+    RefreshAvailableFiles();
     AcquireSRWLockExclusive(&g_PatchDataLock);
     g_RawPatches.clear();
     LoadRawPatchJson();
@@ -2013,18 +2222,21 @@ static void ReloadAllPatches() {
 }
 
 static constexpr int kOvW = 296;
-static constexpr int kOvH = 292;
-static constexpr RECT kRcTitle   = { 1, 1, kOvW - 1, 25 };
-static constexpr RECT kRcChkLoc  = { 10, 52, kOvW - 10, 74 };
-static constexpr RECT kRcChkRaw  = { 10, 76, kOvW - 10, 98 };
-static constexpr RECT kRcChkAuto = { 10, 100, kOvW - 10, 122 };
-static constexpr RECT kRcChkFov  = { 10, 124, kOvW - 10, 146 };
-static constexpr RECT kRcFovStep = { 10, 148, kOvW - 10, 170 };
-static constexpr RECT kRcFovDec  = { kOvW - 96, 148, kOvW - 68, 170 };
-static constexpr RECT kRcFovInc  = { kOvW - 38, 148, kOvW - 10, 170 };
-static constexpr RECT kRcLangRow = { 10, 172, kOvW - 10, 194 };
-static constexpr RECT kRcChkFont = { 10, 196, kOvW - 10, 218 };
-static constexpr RECT kRcBtnRel  = { 10, 226, 144, 254 };
+static constexpr int kOvH = 316;
+static constexpr int kOvItemCount = 9;
+static constexpr RECT kRcTitle      = { 1, 1, kOvW - 1, 25 };
+static constexpr RECT kRcChkLoc     = { 10, 52, kOvW - 10, 74 };
+static constexpr RECT kRcChkRaw     = { 10, 76, kOvW - 10, 98 };
+static constexpr RECT kRcChkAuto    = { 10, 100, kOvW - 10, 122 };
+static constexpr RECT kRcChkFov     = { 10, 124, kOvW - 10, 146 };
+static constexpr RECT kRcFovStep    = { 10, 148, kOvW - 10, 170 };
+static constexpr RECT kRcFovDec     = { kOvW - 96, 148, kOvW - 68, 170 };
+static constexpr RECT kRcFovInc     = { kOvW - 38, 148, kOvW - 10, 170 };
+static constexpr RECT kRcLangRow    = { 10, 172, kOvW - 10, 194 };
+static constexpr RECT kRcChkFont    = { 10, 196, kOvW - 10, 218 };
+static constexpr RECT kRcOvLangRow  = { 10, 220, kOvW - 10, 242 };
+static constexpr RECT kRcOvLangDec  = { kOvW - 96, 220, kOvW - 68, 242 };
+static constexpr RECT kRcBtnRel     = { 10, 250, 144, 278 };
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -2099,6 +2311,7 @@ static void ActivateOverlayItem(int idx, int dir = 0) {
             else { g_UiCurveDeltaZ = 0.15f; SaveOverlayConfig(); }
             break;
         case 5:
+            g_CfgUiLangExplicit = true;
             InterlockedExchange(&g_CfgUiLangEn, g_CfgUiLangEn ? 0 : 1);
             ApplyLocActiveState();
             SaveOverlayConfig();
@@ -2107,13 +2320,45 @@ static void ActivateOverlayItem(int idx, int dir = 0) {
             InterlockedExchange(&g_CfgCustomFonts, g_CfgCustomFonts ? 0 : 1);
             SaveOverlayConfig();
             break;
-        case 7:
+        case 7: {
+            LONG next = (dir < 0) ? ((g_CfgOverlayLang + 2) % 3) : ((g_CfgOverlayLang + 1) % 3);
+            InterlockedExchange(&g_CfgOverlayLang, next);
+            SaveOverlayConfig();
+            break;
+        }
+        case 8:
             ReloadAllPatches();
             break;
     }
 }
 
+static void ClampOverlayToMonitor(HWND hwnd) {
+    POINT pt = { g_OverlayX + kOvW / 2, g_OverlayY + kOvH / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        const RECT& wa = mi.rcWork;
+        int x = g_OverlayX;
+        int y = g_OverlayY;
+        if (x + kOvW > wa.right)  x = wa.right - kOvW;
+        if (y + kOvH > wa.bottom) y = wa.bottom - kOvH;
+        if (x < wa.left)          x = wa.left;
+        if (y < wa.top)           y = wa.top;
+        if (x != g_OverlayX || y != g_OverlayY) {
+            g_OverlayX = x;
+            g_OverlayY = y;
+            if (hwnd) {
+                SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            SaveOverlayConfig();
+        }
+    }
+}
+
 static void OpenOverlay(HWND hwnd) {
+    RefreshAvailableFiles();
+    ClampOverlayToMonitor(hwnd);
     InterlockedExchange(&g_OverlayVisible, 1);
     ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -2128,6 +2373,31 @@ static void CloseOverlay(HWND hwnd, bool restoreGameFocus) {
     if (restoreGameFocus && g_GameHwnd && IsWindow(g_GameHwnd)) {
         SetForegroundWindow(g_GameHwnd);
     }
+}
+
+static void FormatHotkeyName(int vk, wchar_t outBuf[24]) {
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        swprintf_s(outBuf, 24, L"F%d", (vk - VK_F1) + 1);
+        return;
+    }
+    UINT sc = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+    if (sc != 0) {
+        LONG lParam = static_cast<LONG>(sc << 16);
+        switch (vk) {
+            case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END:
+            case VK_PRIOR:  case VK_NEXT:   case VK_LEFT: case VK_RIGHT:
+            case VK_UP:     case VK_DOWN:   case VK_DIVIDE: case VK_NUMLOCK:
+            case VK_RCONTROL: case VK_RMENU:
+                lParam |= (1L << 24);
+                break;
+            default:
+                break;
+        }
+        if (GetKeyNameTextW(lParam, outBuf, 24) > 0) {
+            return;
+        }
+    }
+    swprintf_s(outBuf, 24, L"VK %d", vk);
 }
 
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2187,10 +2457,10 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         case WM_KEYDOWN: {
             if (wp == VK_UP) {
-                s_Selected = (s_Selected + 7) % 8;
+                s_Selected = (s_Selected + kOvItemCount - 1) % kOvItemCount;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_DOWN) {
-                s_Selected = (s_Selected + 1) % 8;
+                s_Selected = (s_Selected + 1) % kOvItemCount;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_LEFT) {
                 ActivateOverlayItem(s_Selected, -1);
@@ -2258,9 +2528,17 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 s_Selected = 6;
                 ActivateOverlayItem(6);
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcBtnRel, pt)) {
+            } else if (PtInRect(&kRcOvLangDec, pt)) {
                 s_Selected = 7;
-                ActivateOverlayItem(7);
+                ActivateOverlayItem(7, -1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcOvLangRow, pt)) {
+                s_Selected = 7;
+                ActivateOverlayItem(7, +1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcBtnRel, pt)) {
+                s_Selected = 8;
+                ActivateOverlayItem(8);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2270,6 +2548,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
+            const bool ruUi = IsOverlayRussian();
 
             // Background & orange border
             HBRUSH bg = CreateSolidBrush(RGB(16, 20, 26));
@@ -2287,36 +2566,59 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             SetBkMode(hdc, TRANSPARENT);
             SelectObject(hdc, s_FontBold);
             SetTextColor(hdc, RGB(255, 140, 30));
-            RECT tLeft = { 10, 3, 160, 23 };
-            DrawTextW(hdc, L"ED RU FIX", -1, &tLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT tLeft = { 10, 3, 185, 23 };
+            DrawTextW(hdc, L"ED RU FIX v" ED_FIX_VER_WSTR, -1, &tLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             SelectObject(hdc, s_Font);
             SetTextColor(hdc, RGB(170, 178, 190));
-            RECT tRight = { 140, 3, kOvW - 10, 23 };
-            wchar_t hkLabel[32] = L"[F6] скрыть";
-            if (g_OverlayHotkeyVk >= VK_F1 && g_OverlayHotkeyVk <= VK_F12) {
-                swprintf_s(hkLabel, L"[F%d] скрыть", (g_OverlayHotkeyVk - VK_F1) + 1);
-            } else {
-                swprintf_s(hkLabel, L"[VK %d] скрыть", g_OverlayHotkeyVk);
-            }
+            RECT tRight = { 185, 3, kOvW - 10, 23 };
+            wchar_t keyName[24] = {};
+            FormatHotkeyName(g_OverlayHotkeyVk, keyName);
+            wchar_t hkLabel[48] = {};
+            swprintf_s(hkLabel, L"[%s] %s", keyName, ruUi ? L"скрыть" : L"hide");
             DrawTextW(hdc, hkLabel, -1, &tRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-            // Client language status
+            // Client language + always-visible hook health counter
             const LONG isRu = g_ClientIsRussian;
             const bool autoBlocked = (g_CfgAutoRuOnly && isRu == 0);
-            const wchar_t* statusStr =
-                (isRu == 1) ? L"Клиент: RU  (активно)" :
-                (isRu == 0) ? (autoBlocked ? L"Клиент: EN/Other  (RU-фикс авто-выкл)" : L"Клиент: EN/Other  (принудительно вкл)") :
-                              L"Клиент: определение...";
-            SetTextColor(hdc, autoBlocked ? RGB(230, 170, 70) : RGB(120, 210, 150));
-            RECT rcStat = { 10, 29, kOvW - 10, 47 };
-            DrawTextW(hdc, statusStr, -1, &rcStat, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            const LONG hooksOk = g_HooksInstalled;
+            if (hooksOk < kHooksTotal) {
+                wchar_t warnBuf[96] = {};
+                swprintf_s(warnBuf,
+                           ruUi ? L"⚠ Хуки: %ld/%ld (нужно обновление!)"
+                                : L"⚠ Hooks: %ld/%ld (update mod!)",
+                           hooksOk, kHooksTotal);
+                SetTextColor(hdc, RGB(255, 95, 75));
+                RECT rcStat = { 10, 29, kOvW - 10, 47 };
+                DrawTextW(hdc, warnBuf, -1, &rcStat, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                const wchar_t* statusStr = ruUi
+                    ? ((isRu == 1) ? L"Клиент: RU (активно)" :
+                       (isRu == 0) ? (autoBlocked ? L"Клиент: EN (авто-выкл)" : L"Клиент: EN (принуд. вкл)") :
+                                     L"Клиент: определение...")
+                    : ((isRu == 1) ? L"Client: RU (active)" :
+                       (isRu == 0) ? (autoBlocked ? L"Client: EN (auto-off)" : L"Client: EN (forced on)") :
+                                     L"Client: detecting...");
+                SetTextColor(hdc, autoBlocked ? RGB(230, 170, 70) : RGB(120, 210, 150));
+                RECT rcStatL = { 10, 29, kOvW - 92, 47 };
+                DrawTextW(hdc, statusStr, -1, &rcStatL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                wchar_t hkCntBuf[32] = {};
+                swprintf_s(hkCntBuf, ruUi ? L"Хуки: %ld/%ld" : L"Hooks: %ld/%ld", hooksOk, kHooksTotal);
+                SetTextColor(hdc, RGB(120, 210, 150));
+                RECT rcStatR = { kOvW - 92, 29, kOvW - 10, 47 };
+                DrawTextW(hdc, hkCntBuf, -1, &rcStatR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
 
             // Checkboxes
-            DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, s_Selected == 0, L"Патч локализации (:txt)");
-            DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, s_Selected == 1, L"3D-табло и сырые строки");
-            DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2, L"Только для RU-клиента (авто)");
-            DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       s_Selected == 3, L"Фикс UI при высоком FOV");
+            DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, s_Selected == 0,
+                            ruUi ? L"Патч локализации (:txt)" : L"Localization patch (:txt)");
+            DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, s_Selected == 1,
+                            ruUi ? L"3D-табло и сырые строки" : L"3D signs & raw strings");
+            DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2,
+                            ruUi ? L"Только для RU-клиента (авто)" : L"RU client only (auto)");
+            DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       s_Selected == 3,
+                            ruUi ? L"Фикс UI при высоком FOV" : L"High-FOV UI edge fix");
 
             // Live UI FOV curve stepper row (item #4)
             if (s_Selected == 4) {
@@ -2333,7 +2635,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             const bool fovDim = (g_CfgClampFov == 0);
             SetTextColor(hdc, fovDim ? RGB(120, 126, 136) : (s_Selected == 4 ? RGB(255, 200, 130) : RGB(210, 218, 226)));
             RECT rcStepLbl = { kRcFovStep.left + 24, kRcFovStep.top + 1, kRcFovDec.left - 4, kRcFovStep.bottom };
-            DrawTextW(hdc, L"Отступ UI (FOV):", -1, &rcStepLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, ruUi ? L"Отступ UI (FOV):" : L"UI curve (FOV):", -1, &rcStepLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             wchar_t valBuf[32];
             swprintf_s(valBuf, L"‹ %.2f ›", g_UiCurveDeltaZ);
@@ -2352,39 +2654,78 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 FillRect(hdc, &bar, barBr);
                 DeleteObject(barBr);
             }
-            SetTextColor(hdc, s_Selected == 5 ? RGB(255, 200, 130) : RGB(236, 240, 245));
+            const bool needEnMissing = (g_CfgUiLangEn != 0 && isRu != 0 && !g_HasEnPackFile);
+            const bool needRuMissing = (g_CfgUiLangEn == 0 && isRu == 0 && !g_HasRuPackFile);
+            const bool langPackMissing = needEnMissing || needRuMissing;
+            SetTextColor(hdc, langPackMissing ? RGB(210, 130, 80) : (s_Selected == 5 ? RGB(255, 200, 130) : RGB(236, 240, 245)));
             RECT rcLangLbl = { kRcLangRow.left + 4, kRcLangRow.top + 1, kRcFovDec.left - 4, kRcLangRow.bottom };
-            DrawTextW(hdc, L"Язык UI (релог):", -1, &rcLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            SetTextColor(hdc, g_CfgUiLangEn ? RGB(100, 200, 255) : RGB(255, 150, 50));
+            const wchar_t* langRowLbl = langPackMissing
+                ? (ruUi ? L"Язык UI (нет .bin):" : L"Game UI (no .bin):")
+                : (ruUi ? L"Язык UI (релог):"    : L"Game UI (relog):");
+            DrawTextW(hdc, langRowLbl, -1, &rcLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(hdc, langPackMissing ? RGB(130, 136, 146) : (g_CfgUiLangEn ? RGB(100, 200, 255) : RGB(255, 150, 50)));
             RECT rcLangVal = { kRcFovDec.left, kRcLangRow.top + 1, kRcFovInc.right, kRcLangRow.bottom };
             DrawTextW(hdc, g_CfgUiLangEn ? L"‹ EN ›" : L"‹ RU ›", -1, &rcLangVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             // Custom EN-style font pack checkbox (item #6)
-            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, false, s_Selected == 6, L"Шрифт EN-стиль (рестарт)");
+            const bool fontMissing = !g_HasCustomFontsFile;
+            const bool fontRestartPending = !fontMissing && ((g_CfgCustomFonts != 0) != g_CustomFontsActive);
+            const wchar_t* fontLbl = fontMissing
+                ? (ruUi ? L"Шрифт EN-стиль (нет файла)" : L"EN-style font (no file)")
+                : (fontRestartPending
+                    ? (ruUi ? L"Шрифт EN-стиль (рестарт*)" : L"EN-style font (restart*)")
+                    : (ruUi ? L"Шрифт EN-стиль (рестарт)"  : L"EN-style font (restart)"));
+            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, fontMissing, s_Selected == 6, fontLbl);
 
-            // Reload button (item #7)
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 7 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            // Overlay Language switcher row (item #7)
+            if (s_Selected == 7) {
+                RECT hi = { kRcOvLangRow.left - 4, kRcOvLangRow.top, kRcOvLangRow.right + 4, kRcOvLangRow.bottom };
+                HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+                FillRect(hdc, &hi, hiBg);
+                DeleteObject(hiBg);
+                RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+                HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+                FillRect(hdc, &bar, barBr);
+                DeleteObject(barBr);
+            }
+            SelectObject(hdc, s_Font);
+            SetTextColor(hdc, s_Selected == 7 ? RGB(255, 200, 130) : RGB(236, 240, 245));
+            RECT rcOvLangLbl = { kRcOvLangRow.left + 4, kRcOvLangRow.top + 1, kRcFovDec.left - 4, kRcOvLangRow.bottom };
+            DrawTextW(hdc, ruUi ? L"Язык оверлея:" : L"Overlay lang:", -1, &rcOvLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            const LONG ovLang = g_CfgOverlayLang;
+            const wchar_t* ovLangVal =
+                (ovLang == 1) ? L"‹ RU ›" :
+                (ovLang == 2) ? L"‹ EN ›" :
+                (ruUi ? L"‹ Авто ›" : L"‹ Auto ›");
+            SetTextColor(hdc, (ovLang == 2) ? RGB(100, 200, 255) : (ovLang == 1 ? RGB(255, 150, 50) : RGB(120, 210, 150)));
+            RECT rcOvLangVal = { kRcFovDec.left, kRcOvLangRow.top + 1, kRcFovInc.right, kRcOvLangRow.bottom };
+            DrawTextW(hdc, ovLangVal, -1, &rcOvLangVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Reload button (item #8)
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 8 ? RGB(64, 38, 16) : RGB(34, 42, 54));
             FillRect(hdc, &kRcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 7 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 8 ? RGB(255, 160, 50) : RGB(255, 113, 0));
             FrameRect(hdc, &kRcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 7 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            SetTextColor(hdc, s_Selected == 8 ? RGB(255, 220, 160) : RGB(240, 244, 248));
             RECT btnTxt = kRcBtnRel;
-            DrawTextW(hdc, L"Обновить JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, ruUi ? L"Обновить JSON" : L"Reload JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             // Counters
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 226, kOvW - 10, 254 };
+            RECT rcCnt = { 150, 250, kOvW - 10, 278 };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 262, kOvW - 10, 284 };
-            DrawTextW(hdc, L"↑↓ выбор   ←→/Enter настр.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT rcHint = { 10, 286, kOvW - 10, 308 };
+            DrawTextW(hdc, ruUi ? L"↑↓ выбор   ←→/Enter настр.   Esc закрыть"
+                                : L"↑↓ select   ←→/Enter edit   Esc close",
+                      -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             EndPaint(hwnd, &ps);
             return 0;
@@ -2404,6 +2745,8 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
 static DWORD WINAPI OverlayThreadProc(LPVOID) {
     Sleep(2500); // Wait for EliteDangerous64.exe main window to initialize
+    RefreshAvailableFiles();
+    ClampOverlayToMonitor(nullptr);
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
@@ -2498,17 +2841,71 @@ static LONG CALLBACK CrashVehHandler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static void GetExeFileVersionString(HMODULE exeMod, char outBuf[64]) {
+    strcpy_s(outBuf, 64, "unknown");
+    if (!exeMod) return;
+    HRSRC hr = FindResourceW(exeMod, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16)); // RT_VERSION = 16
+    if (!hr) return;
+    DWORD sz = SizeofResource(exeMod, hr);
+    HGLOBAL hg = LoadResource(exeMod, hr);
+    if (!hg || sz < 64) return;
+    const uint8_t* p = static_cast<const uint8_t*>(LockResource(hg));
+    if (!p) return;
+    // Scan for VS_FIXEDFILEINFO signature 0xFEEF04BD (4-byte aligned)
+    for (DWORD off = 0; off + 52 <= sz; off += 4) {
+        uint32_t sig = 0;
+        memcpy(&sig, p + off, 4);
+        if (sig == 0xFEEF04BDU) {
+            uint32_t ms = 0, ls = 0;
+            memcpy(&ms, p + off + 8, 4);
+            memcpy(&ls, p + off + 12, 4);
+            snprintf(outBuf, 64, "%u.%u.%u.%u",
+                     (ms >> 16) & 0xFFFF, ms & 0xFFFF,
+                     (ls >> 16) & 0xFFFF, ls & 0xFFFF);
+            return;
+        }
+    }
+}
+
+static void LogColocatedProxyDlls() {
+    static const wchar_t* const kKnownProxies[] = {
+        L"d3d11.dll", L"dxgi.dll", L"d3d10.dll", L"d3d9.dll",
+        L"version.dll", L"winmm.dll", L"opengl32.dll", L"dinput8.dll",
+        L"ReShade64.dll"
+    };
+    std::string found;
+    for (const wchar_t* name : kKnownProxies) {
+        if (SiblingFileExists(name)) {
+            if (!found.empty()) found += ", ";
+            for (const wchar_t* p = name; *p; ++p) {
+                found.push_back(static_cast<char>(*p));
+            }
+        }
+    }
+    LogMsg("[init] Co-located proxy DLLs: %s", found.empty() ? "none" : found.c_str());
+}
+
 static void InstallHooks() {
     if (!IsEliteDangerousProcess()) return;
+    RotateLogFile();
     AddVectoredExceptionHandler(1, CrashVehHandler);
+
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    char exeVer[64] = {};
+    GetExeFileVersionString(exeMod, exeVer);
+    LogMsg("[init] ED RU FIX v%s (git=%s, built=%s %s) | target=%s | exe=%s",
+           ED_FIX_VER_STR, ED_FIX_GIT_HASH, __DATE__, __TIME__, ED_FIX_GAME_VER, exeVer);
+    LogColocatedProxyDlls();
+
     g_TrackedEntries.reserve(4096);
     LoadOverlayConfig();
     LoadCustomFontGfx();
 
-    HMODULE exeMod = GetModuleHandleW(nullptr);
     if (!exeMod) return;
     TextSection ts = GetTextSection(exeMod);
     if (!ts.start) return;
+
+    LONG hooksOk = 0;
 
     // 1. Install Cyrillic font hook (RegisterScaleformLanguageData)
     static const int16_t kFontPat[] = {
@@ -2523,6 +2920,7 @@ static void InstallHooks() {
     if (uint8_t* addr = FindPattern(ts, kFontPat, sizeof(kFontPat) / sizeof(kFontPat[0]))) {
         if (g_FontDetour.Install(addr, reinterpret_cast<void*>(&Hook_RegisterScaleformLanguageData))) {
             g_OrigRegister = reinterpret_cast<RegisterFn>(g_FontDetour.trampoline);
+            ++hooksOk;
             LogMsg("[font] Hook installed at %p", addr);
         }
     } else {
@@ -2539,6 +2937,7 @@ static void InstallHooks() {
     if (uint8_t* addr = FindPattern(ts, kCreateFontPat, sizeof(kCreateFontPat) / sizeof(kCreateFontPat[0]))) {
         if (g_CreateFontDetour.Install(addr, reinterpret_cast<void*>(&Hook_CreateFontHandle))) {
             g_OrigCreateFontHandle = reinterpret_cast<CreateFontHandleFn>(g_CreateFontDetour.trampoline);
+            ++hooksOk;
             LogMsg("[fontmgr] Hook installed at %p", addr);
         }
     } else {
@@ -2557,6 +2956,7 @@ static void InstallHooks() {
     if (uint8_t* addr = FindPattern(ts, kAddFontDataPat, sizeof(kAddFontDataPat) / sizeof(kAddFontDataPat[0]))) {
         if (g_AddFontDataDetour.Install(addr, reinterpret_cast<void*>(&Hook_AddFontDataResource))) {
             g_OrigAddFontData = reinterpret_cast<AddFontDataResourceFn>(g_AddFontDataDetour.trampoline);
+            ++hooksOk;
             LogMsg("[fontdata] Hook installed at %p", addr);
         }
     } else {
@@ -2578,6 +2978,7 @@ static void InstallHooks() {
         if (uint8_t* addr = FindPattern(ts, kFindPat, sizeof(kFindPat) / sizeof(kFindPat[0]))) {
             if (g_LocDetour.Install(addr, reinterpret_cast<void*>(&Hook_OverlayResourceDomainFind))) {
                 g_OrigFind = reinterpret_cast<FindResourceFn>(g_LocDetour.trampoline);
+                ++hooksOk;
                 LogMsg("[loc] Hook installed at %p (%zu txt patches active)", addr, g_LocPatches.size());
             }
         } else {
@@ -2595,12 +2996,14 @@ static void InstallHooks() {
         if (textSetAddr && textSetAddr[0] == 0x48 && textSetAddr[1] == 0x83 && textSetAddr[2] == 0xEC) {
             if (g_TextSetDetour.Install(textSetAddr, reinterpret_cast<void*>(&Hook_TextSet), 18)) {
                 g_OrigTextSet = reinterpret_cast<TextFieldSetterFn>(g_TextSetDetour.trampoline);
+                ++hooksOk;
                 LogMsg("[raw] TextField::textSet hook installed at %p", textSetAddr);
             }
         }
         if (htmlSetAddr && htmlSetAddr[0] == 0x48 && htmlSetAddr[1] == 0x83 && htmlSetAddr[2] == 0xEC) {
             if (g_HtmlTextSetDetour.Install(htmlSetAddr, reinterpret_cast<void*>(&Hook_HtmlTextSet), 18)) {
                 g_OrigHtmlTextSet = reinterpret_cast<TextFieldSetterFn>(g_HtmlTextSetDetour.trampoline);
+                ++hooksOk;
                 LogMsg("[raw] TextField::htmlTextSet hook installed at %p", htmlSetAddr);
             }
         }
@@ -2632,6 +3035,7 @@ static void InstallHooks() {
         }
 
         if (g_CharToCellTable && g_Utf8ToByteTable) {
+            ++hooksOk;
             LogMsg("[textmesh] Located char->cell=%p, utf8->byte=%p",
                    g_CharToCellTable, g_Utf8ToByteTable);
         } else {
@@ -2643,6 +3047,7 @@ static void InstallHooks() {
         if (HookExeIatEntry(exeMod, "d3d11.dll", "D3D11CreateDevice",
                             reinterpret_cast<void*>(&Hook_D3D11CreateDevice), &origD3D11)) {
             g_OrigD3D11CreateDevice = reinterpret_cast<D3D11CreateDeviceFn>(origD3D11);
+            ++hooksOk;
             LogMsg("[textmesh] Hooked d3d11.dll!D3D11CreateDevice IAT (orig=%p)", origD3D11);
         } else {
             LogMsg("[textmesh] Warning: D3D11CreateDevice IAT entry not found.");
@@ -2657,6 +3062,7 @@ static void InstallHooks() {
             if (uint8_t* addr = FindPattern(ts, kEncodePat, sizeof(kEncodePat) / sizeof(kEncodePat[0]))) {
                 if (g_TextMeshEncodeDetour.Install(addr, reinterpret_cast<void*>(&Hook_TextMeshEncode), 15)) {
                     g_OrigTextMeshEncode = reinterpret_cast<TextMeshEncodeFn>(g_TextMeshEncodeDetour.trampoline);
+                    ++hooksOk;
                     LogMsg("[textmesh] TextMesh UTF-8 encoder hook installed at %p", addr);
                 }
             }
@@ -2672,6 +3078,7 @@ static void InstallHooks() {
             if (uint8_t* addr = FindPattern(ts, kUiFovPat, sizeof(kUiFovPat) / sizeof(kUiFovPat[0]))) {
                 if (g_FovDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiFovOffsetMatrix), 15)) {
                     g_OrigUiFovOffset = reinterpret_cast<UiFovOffsetMatrixFn>(g_FovDetour.trampoline);
+                    ++hooksOk;
                     LogMsg("[ui-fov] ComputeUiFovOffsetMatrix hook installed at %p", addr);
                 }
             } else {
@@ -2690,6 +3097,7 @@ static void InstallHooks() {
             if (uint8_t* addr = FindPattern(ts, kUiPanelInitPat, sizeof(kUiPanelInitPat) / sizeof(kUiPanelInitPat[0]))) {
                 if (g_UiPanelInitDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiPanelInitSurface), 15)) {
                     g_OrigUiPanelInit = reinterpret_cast<UiPanelInitSurfaceFn>(g_UiPanelInitDetour.trampoline);
+                    ++hooksOk;
                     LogMsg("[ui-fov] UiPanelInitSurface hook installed at %p", addr);
                 }
             }
@@ -2703,6 +3111,7 @@ static void InstallHooks() {
             if (uint8_t* addr = FindPattern(ts, kUiPanelPostInitPat, sizeof(kUiPanelPostInitPat) / sizeof(kUiPanelPostInitPat[0]))) {
                 if (g_UiPanelPostInitDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiPanelPostInit), 17)) {
                     g_OrigUiPanelPostInit = reinterpret_cast<UiPanelPostInitFn>(g_UiPanelPostInitDetour.trampoline);
+                    ++hooksOk;
                     LogMsg("[ui-fov] UiPanelPostInit hook installed at %p", addr);
                 }
             }
@@ -2719,11 +3128,15 @@ static void InstallHooks() {
             if (uint8_t* addr = FindPattern(ts, kEngFieldPat, sizeof(kEngFieldPat) / sizeof(kEngFieldPat[0]))) {
                 if (g_EngFieldDetour.Install(addr, reinterpret_cast<void*>(&Hook_LookupEngineerField), 15)) {
                     g_OrigLookupEngField = reinterpret_cast<LookupEngineerFieldFn>(g_EngFieldDetour.trampoline);
+                    ++hooksOk;
                     LogMsg("[engineer] LookupEngineerField hook installed at %p", addr);
                 }
             }
         }
     }
+
+    InterlockedExchange(&g_HooksInstalled, hooksOk);
+    LogMsg("[init] Hooks installed: %ld/%ld", hooksOk, kHooksTotal);
 }
 
 // ============================================================================
@@ -2789,17 +3202,25 @@ DWORD WINAPI Proxy_XInputSetState(DWORD dwUserIndex, void* pVibration) {
 
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_SelfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         InstallHooks();
         if (IsEliteDangerousProcess()) {
-            HANDLE h = CreateThread(nullptr, 0, OverlayThreadProc, nullptr, 0, nullptr);
-            if (h) CloseHandle(h);
+            g_OverlayThread = CreateThread(nullptr, 0, OverlayThreadProc, nullptr, 0, nullptr);
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        // When lpvReserved != nullptr, the process is terminating: OS already stops
+        // threads and reclaims memory, so avoid PostMessageW / VirtualProtect here.
+        if (lpvReserved != nullptr) return TRUE;
+
         if (g_OverlayHwnd) PostMessageW(g_OverlayHwnd, WM_CLOSE, 0, 0);
+        if (g_OverlayThread) {
+            WaitForSingleObject(g_OverlayThread, 1000);
+            CloseHandle(g_OverlayThread);
+            g_OverlayThread = nullptr;
+        }
         g_FontDetour.Restore();
         g_CreateFontDetour.Restore();
         g_AddFontDataDetour.Restore();
