@@ -1652,6 +1652,41 @@ static float* __fastcall Hook_UiFovOffsetMatrix(float* outMat, const float* base
 }
 
 // ============================================================================
+// Hook 7: LookupEngineerField (0x140e799a0 in 4.4.2.1)
+// Frontier's server sends Bill Turner's Homeworld translated as "Алиот" instead
+// of "Alioth", which breaks Galaxy Map lookup & distance calculation.
+// Fixing it in-place on "Homeworld" lookup restores both distance and map link!
+// ============================================================================
+using LookupEngineerFieldFn = uint8_t*(__fastcall*)(void* map, const char* key);
+static Detour15              g_EngFieldDetour;
+static LookupEngineerFieldFn g_OrigLookupEngField = nullptr;
+
+static uint8_t* __fastcall Hook_LookupEngineerField(void* map, const char* key) {
+    uint8_t* entry = g_OrigLookupEngField(map, key);
+    if (entry && key && key[0] == 'H' && strcmp(key, "Homeworld") == 0) {
+        auto* s = *reinterpret_cast<CobraString**>(entry + 0x10);
+        if (s && s->len >= 6 && s->len <= 32) {
+            static const struct { const char* ru; size_t ruLen; const char* en; size_t enLen; } kSysFixes[] = {
+                { "\xD0\x90\xD0\xBB\xD0\xB8\xD0\xBE\xD1\x82", 10, "Alioth",  6 }, // Алиот
+                { "\xD0\xA1\xD0\xB8\xD1\x80\xD0\xB8\xD1\x83\xD1\x81", 12, "Sirius",  6 }, // Сириус
+                { "\xD0\x90\xD1\x85\xD0\xB5\xD0\xBD\xD0\xB0\xD1\x80", 12, "Achenar", 7 }, // Ахенар
+                { "\xD0\xA1\xD0\xBE\xD0\xBB\xD0\xBD\xD1\x86\xD0\xB5", 12, "Sol",     3 }, // Солнце
+                { "\xD0\xA1\xD0\xBE\xD0\xBB",                         6,  "Sol",     3 }, // Сол
+            };
+            for (const auto& f : kSysFixes) {
+                if (s->len == f.ruLen && memcmp(s->chars, f.ru, f.ruLen) == 0) {
+                    memcpy(s->chars, f.en, f.enLen + 1);
+                    s->len = f.enLen;
+                    LogMsg("[engineer] Fixed Homeworld: '%s' -> '%s'", f.ru, f.en);
+                    break;
+                }
+            }
+        }
+    }
+    return entry;
+}
+
+// ============================================================================
 // Draggable Top-Left Elite-themed Win32 Overlay (F6 toggle, live switches,
 // auto-RU client detection, hot-reload JSON, saved in ed_loc_config.ini)
 // ============================================================================
@@ -2210,6 +2245,22 @@ static void InstallHooks() {
                 }
             }
         }
+
+        // 7. Hook LookupEngineerField (0x140e799a0) to fix Russian "Алиот" -> "Alioth"
+        {
+            static const int16_t kEngFieldPat[] = {
+                0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20,
+                0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x30,
+                0x0f, 0xb6, 0x02, 0x48, 0x8b, 0xfa, 0x48, 0xff, 0xc2, 0x4c, 0x8b, 0xf9,
+                0x41, 0xb8, 0x05, 0x15, 0x00, 0x00, 0x84, 0xc0
+            };
+            if (uint8_t* addr = FindPattern(ts, kEngFieldPat, sizeof(kEngFieldPat) / sizeof(kEngFieldPat[0]))) {
+                if (g_EngFieldDetour.Install(addr, reinterpret_cast<void*>(&Hook_LookupEngineerField), 15)) {
+                    g_OrigLookupEngField = reinterpret_cast<LookupEngineerFieldFn>(g_EngFieldDetour.trampoline);
+                    LogMsg("[engineer] LookupEngineerField hook installed at %p", addr);
+                }
+            }
+        }
     }
 }
 
@@ -2297,6 +2348,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         g_FovDetour.Restore();
         g_UiPanelInitDetour.Restore();
         g_UiPanelPostInitDetour.Restore();
+        g_EngFieldDetour.Restore();
     }
     return TRUE;
 }
