@@ -1539,18 +1539,116 @@ static void FindTextFieldSettersInRdata(HMODULE mod, uint8_t*& outTextSet, uint8
 // Works cleanly at ANY FOV (75 deg, 90 deg, 110 deg, 120 deg) without shrinking
 // panels into the center of the screen, and keeps world FOV untouched!
 // ============================================================================
-using UiFovOffsetMatrixFn = float*(__fastcall*)(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist);
-static Detour15            g_FovDetour;
-static UiFovOffsetMatrixFn g_OrigUiFovOffset = nullptr;
+using UiFovOffsetMatrixFn  = float*(__fastcall*)(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist);
+using UiPanelInitSurfaceFn = void*(__fastcall*)(uint8_t* subObj, const char* panelName, const char* texName);
+using UiPanelPostInitFn    = void(__fastcall*)(uint8_t* panelObj);
 
-static float* __fastcall Hook_UiFovOffsetMatrix(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist) {
-    if (g_CfgClampFov && baseFovRad && actualFovRad && dist) {
-        if (*actualFovRad > *baseFovRad + 0.01f && *dist > g_UiCurveDeltaZ + 0.1f) {
-            float dEff = *dist - g_UiCurveDeltaZ;
-            return g_OrigUiFovOffset(outMat, baseFovRad, actualFovRad, &dEff);
+static Detour15             g_FovDetour;
+static Detour15             g_UiPanelInitDetour;
+static Detour15             g_UiPanelPostInitDetour;
+static UiFovOffsetMatrixFn  g_OrigUiFovOffset     = nullptr;
+static UiPanelInitSurfaceFn g_OrigUiPanelInit     = nullptr;
+static UiPanelPostInitFn    g_OrigUiPanelPostInit = nullptr;
+
+static SRWLOCK                         g_FlatPanelsLock = SRWLOCK_INIT;
+static std::unordered_set<void*>       g_FlatUiPanels;
+static std::unordered_set<std::string> g_SeenPanelNames;
+
+static bool ContainsIgnoreCase(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    const size_t nLen = strlen(needle);
+    for (const char* p = haystack; *p; ++p) {
+        size_t i = 0;
+        while (i < nLen && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 0x20);
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 0x20);
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nLen) return true;
+    }
+    return false;
+}
+
+static void* __fastcall Hook_UiPanelInitSurface(uint8_t* subObj, const char* panelName, const char* texName) {
+    void* res = g_OrigUiPanelInit(subObj, panelName, texName);
+    if (subObj) {
+        void* panelObj = subObj - 0x50;
+        const bool isFlat =
+            ContainsIgnoreCase(panelName, "MainMenu") ||
+            ContainsIgnoreCase(texName, "MainMenu") ||
+            ContainsIgnoreCase(panelName, "FrontEnd") ||
+            ContainsIgnoreCase(texName, "FrontEnd");
+
+        bool isNewName = false;
+        std::string logKey = std::string(panelName ? panelName : "") + "|" + std::string(texName ? texName : "");
+        AcquireSRWLockExclusive(&g_FlatPanelsLock);
+        if (isFlat) {
+            g_FlatUiPanels.insert(panelObj);
+        } else {
+            g_FlatUiPanels.erase(panelObj);
+        }
+        if (g_SeenPanelNames.size() < 64) {
+            isNewName = g_SeenPanelNames.emplace(logKey).second;
+        }
+        ReleaseSRWLockExclusive(&g_FlatPanelsLock);
+
+        if (isNewName) {
+            LogMsg("[ui-panel] name='%s', tex='%s' -> %s",
+                   panelName ? panelName : "(null)",
+                   texName ? texName : "(null)",
+                   isFlat ? "FLAT (skip FOV fix)" : "CURVED");
         }
     }
-    return g_OrigUiFovOffset(outMat, baseFovRad, actualFovRad, dist);
+    return res;
+}
+
+static void __fastcall Hook_UiPanelPostInit(uint8_t* panelObj) {
+    g_OrigUiPanelPostInit(panelObj);
+    if (panelObj) {
+        bool isFlat = false;
+        AcquireSRWLockExclusive(&g_FlatPanelsLock);
+        isFlat = (g_FlatUiPanels.erase(panelObj) > 0);
+        ReleaseSRWLockExclusive(&g_FlatPanelsLock);
+
+        // Tag the low 4 mantissa bits of dist ([panelObj + 0x730]) with 0xA for flat panels,
+        // 0x0 for curved panels (< 1e-6 m precision impact, zero per-frame lock overhead).
+        auto* distPtr = reinterpret_cast<float*>(panelObj + 0x730);
+        if (*distPtr > 0.2f && *distPtr < 10.0f) {
+            uint32_t bits = 0;
+            memcpy(&bits, distPtr, 4);
+            bits = (bits & ~0xFu) | (isFlat ? 0xAu : 0x0u);
+            memcpy(distPtr, &bits, 4);
+        }
+    }
+}
+
+static float* __fastcall Hook_UiFovOffsetMatrix(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist) {
+    float* res = g_OrigUiFovOffset(outMat, baseFovRad, actualFovRad, dist);
+    if (g_CfgClampFov && res && baseFovRad && actualFovRad && dist) {
+        uint32_t distBits = 0;
+        memcpy(&distBits, dist, 4);
+        if ((distBits & 0xFu) == 0xAu) {
+            return res; // Flat panel (MainMenu / FrontEnd) -> 0% shift
+        }
+        if (*actualFovRad > *baseFovRad + 0.01f && *dist > g_UiCurveDeltaZ + 0.1f) {
+            const float d      = *dist;
+            const float dzOrig = res[14];       // d * (r - 1), negative when actualFov > baseFov
+            const float zOrig  = d + dzOrig;    // d * r
+            if (dzOrig < 0.0f && zOrig > 0.05f) {
+                // Curved-edge shift: delta = g_UiCurveDeltaZ * (1 - r) = -dzOrig * (g_UiCurveDeltaZ / d)
+                // Cap relative depth pullback to 10% so ultra-high on-foot FOV (110 deg) keeps
+                // notifications tucked cleanly in the bottom-right corner instead of floating up.
+                float delta    = (-dzOrig) * (g_UiCurveDeltaZ / d);
+                float maxDelta = zOrig * 0.10f;
+                if (delta > maxDelta) delta = maxDelta;
+                res[14] = dzOrig + delta;
+            }
+        }
+    }
+    return res;
 }
 
 // ============================================================================
@@ -2067,7 +2165,7 @@ static void InstallHooks() {
             }
         }
 
-        // 6. Hook ComputeUiFovOffsetMatrix (0x1445e74d0) for UI-only high-FOV fix
+        // 6. Hook ComputeUiFovOffsetMatrix (0x1445e74d0) + per-panel flat exclusion (MainMenu)
         {
             static const int16_t kUiFovPat[] = {
                 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x40,
@@ -2081,6 +2179,35 @@ static void InstallHooks() {
                 }
             } else {
                 LogMsg("[ui-fov] ComputeUiFovOffsetMatrix pattern not found.");
+            }
+
+            static const int16_t kUiPanelInitPat[] = {
+                0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+                0x48, 0x89, 0x7c, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xec, 0x70,
+                0x48, 0x8d, 0x05, -1, -1, -1, -1,
+                0xc6, 0x41, 0x08, 0x00, 0x48, 0x89, 0x01, 0x48, 0x8b, 0xea,
+                0x48, 0x8d, 0x05, -1, -1, -1, -1,
+                0x48, 0x8b, 0xf9, 0x48, 0x89, 0x41, 0x10,
+                0x48, 0x8d, 0x15, -1, -1, -1, -1
+            };
+            if (uint8_t* addr = FindPattern(ts, kUiPanelInitPat, sizeof(kUiPanelInitPat) / sizeof(kUiPanelInitPat[0]))) {
+                if (g_UiPanelInitDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiPanelInitSurface), 15)) {
+                    g_OrigUiPanelInit = reinterpret_cast<UiPanelInitSurfaceFn>(g_UiPanelInitDetour.trampoline);
+                    LogMsg("[ui-fov] UiPanelInitSurface hook installed at %p", addr);
+                }
+            }
+
+            static const int16_t kUiPanelPostInitPat[] = {
+                0x48, 0x89, 0x5c, 0x24, 0x20, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57,
+                0x48, 0x83, 0xec, 0x20,
+                0xc6, 0x81, 0xd1, 0x07, 0x00, 0x00, 0x00,
+                0x4c, 0x8b, 0xe9, 0x48, 0x8b, 0x49, 0x28, 0x48
+            };
+            if (uint8_t* addr = FindPattern(ts, kUiPanelPostInitPat, sizeof(kUiPanelPostInitPat) / sizeof(kUiPanelPostInitPat[0]))) {
+                if (g_UiPanelPostInitDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiPanelPostInit), 17)) {
+                    g_OrigUiPanelPostInit = reinterpret_cast<UiPanelPostInitFn>(g_UiPanelPostInitDetour.trampoline);
+                    LogMsg("[ui-fov] UiPanelPostInit hook installed at %p", addr);
+                }
             }
         }
     }
@@ -2168,6 +2295,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         g_HtmlTextSetDetour.Restore();
         g_TextMeshEncodeDetour.Restore();
         g_FovDetour.Restore();
+        g_UiPanelInitDetour.Restore();
+        g_UiPanelPostInitDetour.Restore();
     }
     return TRUE;
 }

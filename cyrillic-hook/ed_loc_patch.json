@@ -13,5 +13,14 @@
   "module_category_experimentalweaponstabiliser": "Стабилизаторы оружия",
   "station_services_fleet_carrier_mangement": "Меню флотоносца",
   "sa_carrier_warpseat_captain_name": "Меню флотоносца",
-  "int_panel_carriermanagement": "Меню флотоносца"
+  "int_panel_carriermanagement": "Меню флотоносца",
+  "commonui_high": "Высок.",
+  "commonui_medium": "Средн.",
+  "commonui_low": "Низк.",
+  "commonui_depleted": "Исчерпано",
+  "commonui_buyarx": "Купить Arx",
+  "commonui_purchase": "Купить",
+  "commonui_search": "Поиск",
+  "info_fss_planetary_mining_resources": "Залежи минералов",
+  "roleswitch_button_rigs": "Буровые"
 }
