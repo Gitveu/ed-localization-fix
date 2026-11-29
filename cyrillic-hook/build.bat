@@ -34,6 +34,8 @@ if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /utf-8 /O2 /MT /LD /EHsc /W4 /DED_FIX_GIT_HASH=\"%GIT_HASH%\" xinput9_1_0.cpp version.res user32.lib gdi32.lib /link /DEF:xinput9_1_0.def /OUT:XINPUT9_1_0.dll
 if errorlevel 1 exit /b %errorlevel%
 
+del /Q xinput9_1_0.obj xinput9_1_0.lib xinput9_1_0.exp version.res 2>nul
+
 :: 4. Auto-deploy to Elite Dangerous directory (ED_GAME_DIR -> Steam registry -> fallback)
 set "GAME_DIR=%ED_GAME_DIR%"
 if not defined GAME_DIR (
