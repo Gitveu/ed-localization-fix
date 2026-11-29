@@ -317,11 +317,13 @@ def serialize_define_font3(font: dict) -> bytes:
 
 def inject_cyrillic_from_ttf(font: dict, tt: TTFont, scale_mult: float = 1.0,
                              mono_advance: int = 0, uppercase_only: bool = False,
-                             replace_existing_cyrillic: bool = True):
+                             replace_existing_cyrillic: bool = True,
+                             scale_x_mult: float = 0.0):
     cmap = tt.getBestCmap()
     hmtx = tt["hmtx"]
     upm = tt["head"].unitsPerEm
-    base_scale = (SWF_EM / float(upm)) * scale_mult
+    base_scale_y = (SWF_EM / float(upm)) * scale_mult
+    base_scale_x = (SWF_EM / float(upm)) * (scale_x_mult if scale_x_mult > 0.0 else scale_mult)
 
     injected = 0
     for cp in CYRILLIC_CPS:
@@ -335,17 +337,17 @@ def inject_cyrillic_from_ttf(font: dict, tt: TTFont, scale_mult: float = 1.0,
         if not gname:
             continue
         raw_adv, _ = hmtx[gname]
-        adv = int(round(raw_adv * base_scale))
+        adv = int(round(raw_adv * base_scale_x))
         x_off = 0.0
-        scale_x = base_scale
+        scale_x = base_scale_x
         if mono_advance > 0:
             if adv > mono_advance:
-                scale_x = base_scale * (mono_advance / float(adv))
+                scale_x = base_scale_x * (mono_advance / float(adv))
                 adv = mono_advance
             else:
                 x_off = (mono_advance - adv) * 0.5
                 adv = mono_advance
-        shape_bytes, (xmin, xmax, ymin, ymax) = ttf_glyph_to_swf_shape(tt, gname, scale_x, base_scale, x_off)
+        shape_bytes, (xmin, xmax, ymin, ymax) = ttf_glyph_to_swf_shape(tt, gname, scale_x, base_scale_y, x_off)
         rect_bytes = encode_swf_rect(xmin, xmax, ymin, ymax)
         font["glyphs"][cp] = (shape_bytes, adv, rect_bytes)
         injected += 1
@@ -371,9 +373,10 @@ def main():
     hdr_end = ((5 + 4 * nbits + 7) // 8) + 4
     swf_header = body[:hdr_end]
 
-    # Extract original DefineFont3 tags & metadata tags from fonts_roman.gfx
+    # Extract original DefineFont3 tags & header/AS3 tags from fonts_roman.gfx
     orig_fonts = {}
-    other_tags_before = []
+    header_tags = []
+    do_abc_payload = None
     symbol_class_payload = None
 
     pos = hdr_end
@@ -392,30 +395,35 @@ def main():
         if tag == 75:
             f = parse_define_font3(payload)
             orig_fonts[f["id"]] = f
+        elif tag == 82:
+            do_abc_payload = payload
         elif tag == 76:
             symbol_class_payload = payload
-        else:
-            other_tags_before.append((tag, payload))
+        elif tag in (1000, 69, 9, 86):
+            # ExporterInfo, FileAttributes, SetBackgroundColor, DefineSceneAndFrameLabelData
+            header_tags.append((tag, payload))
 
     # Load open-source Cyrillic TTFs
     play_reg = TTFont(os.path.join(ttf_dir, "Play-Regular.ttf"))
     play_bold = TTFont(os.path.join(ttf_dir, "Play-Bold.ttf"))
     jura_vf = TTFont(os.path.join(ttf_dir, "Jura-VF.ttf"))
-    jura_semi = instantiateVariableFont(jura_vf, {"wght": 600})
+    jura_tele = instantiateVariableFont(jura_vf, {"wght": 520})
+    jura_euro = instantiateVariableFont(jura_vf, {"wght": 580})
 
-    # 1. Telegrama Render (id=1): keep 100% original Latin/digits + inject Jura SemiBold Cyrillic (mono 13660)
+    # 1. Telegrama Render (id=1): keep 100% original Latin/digits + inject Jura Medium Cyrillic (mono 13660)
     f_tele = orig_fonts[1]
-    n1 = inject_cyrillic_from_ttf(f_tele, jura_semi, scale_mult=0.96, mono_advance=13660, uppercase_only=False)
-    print(f"Telegrama Render: {len(f_tele['glyphs'])} glyphs (+{n1} Cyrillic from Jura SemiBold)")
+    n1 = inject_cyrillic_from_ttf(f_tele, jura_tele, scale_mult=1.08, mono_advance=13660, uppercase_only=False)
+    print(f"Telegrama Render: {len(f_tele['glyphs'])} glyphs (+{n1} Cyrillic from Jura wght=520)")
 
-    # 2. Euro Caps (id=2): keep original Latin/digits + inject Play Bold uppercase Cyrillic (fixes Ь, Ъ, АВЕКМНОРСТХ, lowercase)
+    # 2. Euro Caps (id=2): keep original Latin/digits + inject Jura wght=580 uppercase Cyrillic
+    #    Exact cap-height match (11700), compact width (0.83) so RU tabs/headers never clip!
     f_euro = orig_fonts[2]
-    n2 = inject_cyrillic_from_ttf(f_euro, play_bold, scale_mult=0.92, mono_advance=0, uppercase_only=True)
-    print(f"Euro Caps:        {len(f_euro['glyphs'])} glyphs (+{n2} Cyrillic from Play Bold uppercase)")
+    n2 = inject_cyrillic_from_ttf(f_euro, jura_euro, scale_mult=0.86, scale_x_mult=0.83, mono_advance=0, uppercase_only=True)
+    print(f"Euro Caps:        {len(f_euro['glyphs'])} glyphs (+{n2} Cyrillic from Jura wght=580 uppercase)")
 
     # 3. Sintony Bold (id=3): keep original Latin/digits + inject Play Bold Cyrillic
     f_sbold = orig_fonts[3]
-    n3 = inject_cyrillic_from_ttf(f_sbold, play_bold, scale_mult=0.96, mono_advance=0, uppercase_only=False)
+    n3 = inject_cyrillic_from_ttf(f_sbold, play_bold, scale_mult=0.94, mono_advance=0, uppercase_only=False)
     print(f"Sintony Bold:     {len(f_sbold['glyphs'])} glyphs (+{n3} Cyrillic from Play Bold)")
 
     # 4. Sintony (id=4): keep original Latin/digits + inject Play Regular Cyrillic
@@ -435,21 +443,24 @@ def main():
         "glyphs": dict(f_sint["glyphs"]),
     }
 
-    # Build uncompressed SWF body
+    # Build uncompressed SWF body (exact same Frame 1 layout as fonts_roman.gfx:
+    # header tags -> DefineFont3 (id 1..5) -> DoABC -> SymbolClass -> ShowFrame -> End)
     out_body = bytearray(swf_header)
-    for t, p in other_tags_before:
+    for t, p in header_tags:
         out_body += make_swf_tag(t, p)
 
     for f in (f_tele, f_euro, f_sbold, f_sint, f_hyp):
         out_body += make_swf_tag(75, serialize_define_font3(f))
 
-    # SymbolClass (Tag 76): export all 5 fonts
-    sym = bytearray(struct.pack("<H", 5))
-    for fid, sname in [(1, "Telegrama Render"), (2, "Euro Caps"), (3, "Sintony Bold"), (4, "Sintony"), (5, "Hypatia Sans Pro")]:
-        sym += struct.pack("<H", fid) + sname.encode("utf-8") + b"\x00"
-    out_body += make_swf_tag(76, bytes(sym))
+    if do_abc_payload is not None:
+        out_body += make_swf_tag(82, do_abc_payload)
 
-    # ShowFrame (Tag 1) + End (Tag 0)
+    # Preserve original SymbolClass (Tag 76):
+    # [(4, '$ParagraphFont'), (3, '$BoldParagraphFont'), (2, '$TitleFont'), (1, '$NumeralFont')]
+    if symbol_class_payload is not None:
+        out_body += make_swf_tag(76, symbol_class_payload)
+
+    # Single ShowFrame (Tag 1) + End (Tag 0)
     out_body += struct.pack("<HH", (1 << 6) | 0, 0)
 
     # Wrap in Scaleform CFX v27 header (8 bytes + zlib stream)

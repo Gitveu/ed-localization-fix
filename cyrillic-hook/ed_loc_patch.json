@@ -62,5 +62,21 @@
   "carrierdockbsquadron_layout01_name": "Флотоносец эскадрильи класса Javelin",
   "carrierdockbsquadron_layout02_name": "Флотоносец эскадрильи класса Orion",
   "carrierdockbsquadron_layout03_name": "Флотоносец эскадрильи класса Steadfast",
-  "carrierdockbsquadron_layout04_name": "Флотоносец эскадрильи класса Aquilus"
+  "carrierdockbsquadron_layout04_name": "Флотоносец эскадрильи класса Aquilus",
+  "location_system_name": "$#name;",
+  "light_second_symbol": "<font face='$TitleFont'>св.с</font>",
+  "kilo_light_second_symbol": "<font face='$TitleFont'>ксв.с</font>",
+  "astro_unit_symbol": "<font face='$TitleFont'>а.е.</font>",
+  "light_year_symbol": "<font face='$TitleFont'>св.л.</font>",
+  "kilo_light_year_symbol": "<font face='$TitleFont'>ксв.л.</font>",
+  "tabbed": "Сверн.",
+  "comms_voice_messages": "Чат голосового канала",
+  "int_engine_size7_class5_gravityoptimised_mkii_longname": "Грав. маневр. двигатели Mk II",
+  "int_hyperdrive_overcharge_size8_class5_overchargebooster_mkii_longname": "Улучш. двигатель FSD (ПГР) Mk II",
+  "int_mkiilargebuggybay_size2_class3_name": "Крупный гараж ТРП Mk II",
+  "int_mkiilargebuggybay_size2_class3_longname": "Крупный гараж ТРП Mk II",
+  "int_mkiilargebuggybay_size4_class3_name": "Крупный гараж ТРП Mk II",
+  "int_mkiilargebuggybay_size4_class3_longname": "Крупный гараж ТРП Mk II",
+  "int_mkiilargebuggybay_size6_class3_name": "Крупный гараж ТРП Mk II",
+  "int_mkiilargebuggybay_size6_class3_longname": "Крупный гараж ТРП Mk II"
 }

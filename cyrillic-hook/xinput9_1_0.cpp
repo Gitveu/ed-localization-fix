@@ -1419,13 +1419,13 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
     const size_t n = static_cast<size_t>(s->len);
     const char*  c = s->chars;
 
-    // Intercept fonts_cyrillic:gfx (or fonts_roman:gfx) to swap CFX bytes with ed_custom_fonts.gfx
-    if (g_CustomFontsActive &&
+    // Intercept fonts_cyrillic:gfx (or fonts_roman:gfx) once at startup to inject ed_custom_fonts.gfx
+    static volatile LONG s_SwappedGfx = 0;
+    if (g_CustomFontsActive && !s_SwappedGfx &&
         ((n == 18 && _strnicmp(c, "fonts_cyrillic:gfx", 18) == 0) ||
          (n == 15 && _strnicmp(c, "fonts_roman:gfx", 15) == 0))) {
         uint64_t rawPtr = entry->data_ptr;
         if (rawPtr != 0 && (rawPtr & 3ULL) == 0) {
-            static volatile LONG s_SwappedGfx = 0;
             if (InterlockedCompareExchange(&s_SwappedGfx, 1, 0) == 0) {
                 auto* base = reinterpret_cast<uint8_t*>(rawPtr);
                 // Scan first 64 bytes of FGDK:GFx4:gfx header for pointer to "CFX\x1b" + matching size
@@ -1435,16 +1435,23 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
                     if (reinterpret_cast<uintptr_t>(ptrCandidate) > 0x10000000ULL &&
                         !IsBadReadPtr(ptrCandidate, 8) &&
                         memcmp(ptrCandidate, "CFX\x1b", 4) == 0) {
-                        *reinterpret_cast<uint8_t**>(base + off) = g_CustomFontGfxBytes.data();
-                        // Patch adjacent uint32 size field (either at off+8 or off-4/off-8)
+                        // Locate adjacent uint32 size field (either at off+8 or off-4/off-8)
                         for (size_t sOff = 0; sOff <= 56; sOff += 4) {
                             if (sOff == off || sOff == off + 4) continue;
                             uint32_t v = *reinterpret_cast<uint32_t*>(base + sOff);
                             if (v >= 100000 && v <= 500000) {
-                                *reinterpret_cast<uint32_t*>(base + sOff) = static_cast<uint32_t>(g_CustomFontGfxBytes.size());
-                                LogMsg("[font] Swapped '%.*s' CFX buffer (ptr@+0x%zx, size@+0x%zx: %u -> %zu bytes)",
-                                       static_cast<int>(n), c, off, sOff, v, g_CustomFontGfxBytes.size());
-                                patched = true;
+                                // Copy IN-PLACE into Cobra's own buffer (do NOT replace ptr@+0x0,
+                                // because Cobra's GFxFile destructor calls Cobra::Free(ptr@+0x0) after parsing!).
+                                if (g_CustomFontGfxBytes.size() <= v) {
+                                    memcpy(ptrCandidate, g_CustomFontGfxBytes.data(), g_CustomFontGfxBytes.size());
+                                    *reinterpret_cast<uint32_t*>(base + sOff) = static_cast<uint32_t>(g_CustomFontGfxBytes.size());
+                                    LogMsg("[font] Replaced '%.*s' CFX in-place (ptr@+0x%zx=%p, size@+0x%zx: %u -> %zu bytes)",
+                                           static_cast<int>(n), c, off, ptrCandidate, sOff, v, g_CustomFontGfxBytes.size());
+                                    patched = true;
+                                } else {
+                                    LogMsg("[font] Error: ed_custom_fonts.gfx (%zu bytes) exceeds '%.*s' buffer (%u bytes)!",
+                                           g_CustomFontGfxBytes.size(), static_cast<int>(n), c, v);
+                                }
                                 break;
                             }
                         }
@@ -1460,9 +1467,11 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
         return entry;
     }
 
-    // Intercept DefaultExtendedCharacterSet:kerning
-    if (n == 35 && memcmp(c, "DefaultExtendedCharacterSet:kerning", 35) == 0) {
+    // Intercept DefaultExtendedCharacterSet:kerning once at startup
+    static volatile LONG s_KerningDone = 0;
+    if (!s_KerningDone && n == 35 && memcmp(c, "DefaultExtendedCharacterSet:kerning", 35) == 0) {
         PatchKerningResourceIfNeeded(entry);
+        InterlockedExchange(&s_KerningDone, 1);
         return entry;
     }
 
@@ -1500,11 +1509,16 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
     }
     ReleaseSRWLockShared(&g_PatchDataLock);
 
-    // Track every resolved :txt entry so live RU <-> EN switching works without restart
-    {
+    // Track every resolved :txt entry so live RU <-> EN switching works without restart.
+    // Fast-path uses a shared (reader) lock so multi-threaded Cobra lookups run lock-free in parallel;
+    // exclusive lock is only acquired once per brand-new ResourceEntry*.
+    bool alreadyTracked = false;
+    AcquireSRWLockShared(&g_TrackedLock);
+    alreadyTracked = (g_TrackedEntries.find(entry) != g_TrackedEntries.end());
+    ReleaseSRWLockShared(&g_TrackedLock);
+    if (!alreadyTracked) {
         AcquireSRWLockExclusive(&g_TrackedLock);
-        auto trIt = g_TrackedEntries.find(entry);
-        if (trIt == g_TrackedEntries.end()) {
+        if (g_TrackedEntries.find(entry) == g_TrackedEntries.end()) {
             g_TrackedEntries.emplace(entry, TrackedLocEntry{ rawPtr, std::string(keyBuf, keyLen) });
         }
         ReleaseSRWLockExclusive(&g_TrackedLock);
@@ -1594,7 +1608,7 @@ static void* __fastcall Hook_CreateFontHandle(
             }
             LogMsg("[fontmgr] CreateFontHandle('%s', flags=0x%X) -> req='%s', got='%s'",
                    fontName, matchFontFlags,
-                   redirected ? "Hypatia Sans Pro" : "(orig)", actualName);
+                   redirected ? effectiveName : "(orig)", actualName);
         }
     }
 
@@ -2432,8 +2446,62 @@ static bool IsEliteDangerousProcess() {
     return _wcsicmp(name, L"EliteDangerous64.exe") == 0;
 }
 
+static LONG CALLBACK CrashVehHandler(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+        code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_PRIV_INSTRUCTION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    static volatile LONG s_Logged = 0;
+    if (InterlockedCompareExchange(&s_Logged, 1, 0) != 0) return EXCEPTION_CONTINUE_SEARCH;
+
+    uint64_t rip = ep->ContextRecord->Rip;
+    HMODULE mod = nullptr;
+    char modName[MAX_PATH] = "<unknown>";
+    uint64_t rva = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(rip), &mod) && mod) {
+        GetModuleFileNameA(mod, modName, MAX_PATH);
+        const char* slash = strrchr(modName, '\\');
+        if (slash) memmove(modName, slash + 1, strlen(slash + 1) + 1);
+        rva = rip - reinterpret_cast<uint64_t>(mod);
+    }
+    LogMsg("[CRASH] code=0x%08X rip=%p (%s+0x%llX) av_rw=%llu av_addr=%p rcx=%p rdx=%p r8=%p r9=%p rax=%p",
+           code, reinterpret_cast<void*>(rip), modName, static_cast<unsigned long long>(rva),
+           static_cast<unsigned long long>(ep->ExceptionRecord->ExceptionInformation[0]),
+           reinterpret_cast<void*>(ep->ExceptionRecord->ExceptionInformation[1]),
+           reinterpret_cast<void*>(ep->ContextRecord->Rcx),
+           reinterpret_cast<void*>(ep->ContextRecord->Rdx),
+           reinterpret_cast<void*>(ep->ContextRecord->R8),
+           reinterpret_cast<void*>(ep->ContextRecord->R9),
+           reinterpret_cast<void*>(ep->ContextRecord->Rax));
+
+    void* frames[16] = {};
+    USHORT nFrames = CaptureStackBackTrace(0, 16, frames, nullptr);
+    for (USHORT i = 0; i < nFrames; ++i) {
+        HMODULE fm = nullptr;
+        char fName[MAX_PATH] = "<unknown>";
+        uint64_t fRva = 0;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(frames[i]), &fm) && fm) {
+            GetModuleFileNameA(fm, fName, MAX_PATH);
+            const char* sl = strrchr(fName, '\\');
+            if (sl) memmove(fName, sl + 1, strlen(sl + 1) + 1);
+            fRva = reinterpret_cast<uint64_t>(frames[i]) - reinterpret_cast<uint64_t>(fm);
+        }
+        LogMsg("[CRASH]   #%02u %p (%s+0x%llX)", i, frames[i], fName, static_cast<unsigned long long>(fRva));
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void InstallHooks() {
     if (!IsEliteDangerousProcess()) return;
+    AddVectoredExceptionHandler(1, CrashVehHandler);
+    g_TrackedEntries.reserve(4096);
     LoadOverlayConfig();
     LoadCustomFontGfx();
 

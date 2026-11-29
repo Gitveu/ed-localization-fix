@@ -4,6 +4,8 @@
 ovl/
 fonts/
 tools/
+cyrillic-hook/ed_loc_en.bin
+cyrillic-hook/ed_loc_base.bin
 
 # Build intermediates & logs
 cyrillic-hook/*.obj

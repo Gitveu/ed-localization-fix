@@ -320,6 +320,42 @@ struct ScaleformLanguageData {
 - **Причина:** функция **`ComputeUiFovOffsetMatrix`** (`0x1445e74d0`, вызывается из `0x1445575ab` и `0x1447cb51c`) двигает 3D/Scaleform UI-панели вперёд к камере по центру $d = 1.10$:
   $$dz = d \cdot \left(\frac{\tan(56.249^\circ / 2)}{\tan(\text{FOV} / 2)} - 1\right)$$
   У изогнутых (вогнутых) панелей (`Outfitting`, `Notifications`, `HUD`) края выгнуты вперёд к камере ($z_{\text{edge}} = d - \Delta z$, $\Delta z \approx 0.15$). При кастомном `FOV > 60°` сдвиг по $d$ придвигает изогнутые края слишком близко и они улетают за край экрана.
-- **Решение (`Hook_UiFovOffsetMatrix`, AOB-поиск без жёстких RVA):**
-  - При `actualFovRad > baseFovRad` передаёт в оригинал эффективную глубину края $d_{\text{eff}} = d - \Delta z$ (`g_UiCurveDeltaZ = 0.15f`).
-  - В перспективной проекции $\tan(\text{FOV}/2)$ на краях полностью сокращается при **любом** FOV (`75°`, `90°`, `110°`, `120°`), при этом **мировая камера остаётся полностью нетронутой**, плоское Главное меню не сжимается к центру, а Снаряжение и красные/жёлтые уведомления полностью влезают в экран.
+- **Решение (`Hook_UiFovOffsetMatrix` + `Hook_UiPanelInitSurface` `0x1444e8510` + `Hook_UiPanelPostInit` `0x1445343c0`, все по AOB):**
+  - Плоские панели (`MainMenu`, `MainMenuIntro`, `FrontEnd`, `MapUI`) помечаются в младших 4 битах мантиссы `dist` (`[panelObj + 0x730]`, тег `0xA`) → **0% сдвига**.
+  - Изогнутые панели получают компенсацию края `delta = (-dzOrig) * (g_UiCurveDeltaZ / d)` с ограничением `10%` от `zOrig` (`g_UiCurveDeltaZ = 0.15f`, регулируется в реальном времени в `F6`-оверлее `‹ 0.15 ›`, сохраняется как `ui_fov_curve=`). Мировая камера остаётся полностью нетронутой.
+
+---
+
+## 15. Кастомный EN-стиль шрифтов с полной кириллицей (`ed_custom_fonts.gfx`)
+
+Каталог сборки: `cyrillic-hook/build_custom_font_gfx.py` (зависимость: `fontTools`; исходные TTF в `fonts/ttf/`: `Jura-VF.ttf`, `Play-Regular.ttf`, `Play-Bold.ttf`).
+
+### Как устроен `ed_custom_fonts.gfx` (Scaleform CFX v27, ~126 КБ)
+- Берёт оригинальные теги заголовка (`Tag 1000/69/9/86`), `DoABC` (`Tag 82`) и `SymbolClass` (`Tag 76`: `$ParagraphFont`, `$BoldParagraphFont`, `$TitleFont`, `$NumeralFont`) из `fonts_roman.gfx`.
+- Сохраняет **100% оригинальную латиницу и цифры** и дописывает 73 кириллических глифа (`А–Я`, `а–я`, `Ёё`, `№ « » – — … NBSP`) прямо в нативные векторные контуры SWF `DefineFont3` (`Tag 75`):
+  - **`Telegrama Render` (`id=1`, `$NumeralFont`)**: оригинальные цифры/HUD + `Jura` (`wght=520`, `scale_y=1.08`, `mono_advance=13660`).
+  - **`Euro Caps` (`id=2`, `$TitleFont`)**: оригинальная латиница + `Jura` (`wght=580`, `scale_y=0.86`, `scale_x=0.83`, `uppercase_only=True`) — точное совпадение высоты прописных (`11700`) и толщины штриха с `Euro Caps`, плюс компактная ширина, чтобы русские вкладки и заголовки (`ОГНЕВЫЕ ГРУППЫ`, `ПРИОРИТЕТ`) не обрезались.
+  - **`Sintony Bold` (`id=3`, `$BoldParagraphFont`)**: оригинальная латиница + `Play Bold` (`scale=0.94`).
+  - **`Sintony` (`id=4`, `$ParagraphFont`)**: оригинальная латиница + `Play Regular` (`scale=0.96`).
+  - **`Hypatia Sans Pro` (`id=5`)**: безопасный fallback на базе `Sintony`.
+- **Важно про рантайм-подмену (`Hook_OverlayResourceDomainFind`):** деструктор `GFxMemoryFile` (`0x14076097A`) вызывает внутренний `Cobra::Free(ptr@+0x0)` после парсинга `fonts_cyrillic:gfx`. Поэтому указатель `ptr@+0x0` **нельзя** менять на буфер DLL — `ed_custom_fonts.gfx` (~126 КБ) копируется **`memcpy` in-place** поверх родного буфера Cobra (`161 487` Б) с обновлением только `size@+0x8`.
+- Переключатель в `F6`-оверлее: **`Шрифт EN-стиль (рестарт)`** (`custom_fonts=1` в `ed_loc_config.ini`).
+
+---
+
+## 16. Переключение языка UI `RU ↔ EN` без перезапуска (`ed_loc_en.bin`)
+
+- Упакованный словарь английского клиента (`179 164` строк из `extracted/english_uk.json`, формат `EDLP` v1, ~19 МБ, создаётся через `python cyrillic-hook/pack_loc_bin.py extracted/english_uk.json cyrillic-hook/ed_loc_en.bin`).
+- В `F6`-оверлее строка **`Язык UI (релог): ‹ RU › / ‹ EN ›`** (`ui_lang_en=0/1`):
+  - Лениво загружает `ed_loc_en.bin` в отдельную арену `g_EnArena` / `g_EnPatches` при первом переключении на `EN`.
+  - Мгновенно переписывает `ResourceEntry::data_ptr` у всех отслеженных `:txt`-ресурсов в `g_TrackedEntries`; после релога в Главное меню весь UI полностью перерисовывается на выбранном языке.
+  - **Оптимизация горячего пути (`Hook_OverlayResourceDomainFind`):** быстрый путь проверки `g_TrackedEntries` использует `AcquireSRWLockShared` (параллельные чтения без блокировок) с `reserve(4096)` на старте и одноразовыми флагами `s_SwappedGfx` / `s_KerningDone`.
+
+---
+
+## 17. Прочие фиксы (`Bill Turner / Alioth`, 3D `Ъ`, `ed_loc_patch.json`)
+
+- **Фикс инженера Bill Turner (`Hook_LookupEngineerField` `0x140E799A0`, AOB):** исправляет серверную подстановку локализованного названия родной системы (`"Алиот"` → `"Alioth"`, `"Сириус"` → `"Sirius"`, `"Ахенар"` → `"Achenar"`, `"Солнце"`/`"Сол"` → `"Sol"`), восстанавливая расчёт дистанции и кнопку карты галактики.
+- **3D `TextMesh` нативная `Ъ`:** расширены таблицы (`74 → 78`, `0xCC → ячейка 86`), кернинг (`248 → 251`, `Ъ: -0.17f`) и синтез глифа `Ъ` из `Ь` + верхняя перекладина в `Hook_CreateTexture2D` с 2×2 box-фильтрацией mip-уровней `1..5`.
+- **`ed_loc_patch.json` (80 ключей):** Issue #84640, недостающие субтитры костюма Odyssey (`v01_suitfeedback_*`), `commonui_high/medium/low/depleted/buyarx/purchase/search`, унификация `Флотоносец`, восстановление `Lynx Highliner`, фикс дубля `location_system_name` (`"$#name;"`), единицы дистанции в `$TitleFont` (`св.с`, `ксв.с`, `а.е.`, `св.л.`, `ксв.л.`), `Чат голосового канала`, `Сверн.` и сокращение длинных модулей `Mk II`.
+- **Crash-логгер (`CrashVehHandler`):** `AddVectoredExceptionHandler` в `XINPUT9_1_0.dll` логирует фатальные исключения (`0xC0000005` и др.) с `module+RVA`, регистрами и 16 фреймами `CaptureStackBackTrace` в `ed_cyrillic_font.log`.
