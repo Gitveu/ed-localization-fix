@@ -91,6 +91,24 @@ static ScaleformLanguageData g_CyrillicLangData = {
     0
 };
 
+static FontMapEntry g_CustomFontMaps[6] = {
+    { "$ParagraphFont",     "Sintony",          0, {} },
+    { "$BoldParagraphFont", "Sintony Bold",     0, {} },
+    { "$TitleFont",         "Euro Caps",        0, {} },
+    { "$NumeralFont",       "Telegrama Render", 0, {} },
+    { "Arial",              "Sintony",          0, {} },
+    { "Times New Roman",    "Sintony",          0, {} },
+};
+
+static ScaleformLanguageData g_CustomFontLangData = {
+    g_CyrillicFontLibs, // still loads "fonts_cyrillic:gfx", whose CFX buffer we swap to ed_custom_fonts.gfx
+    1,
+    0,
+    g_CustomFontMaps,
+    6,
+    0
+};
+
 // ============================================================================
 // Helpers: path & logging next to our DLL
 // ============================================================================
@@ -198,9 +216,16 @@ private:
 };
 
 static LocArena g_LocArena;
+static LocArena g_EnArena;
 static SRWLOCK  g_PatchDataLock = SRWLOCK_INIT;
 static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_LocPatches;
+static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_EnPatches;
 static std::unordered_map<std::string, std::string, TransparentStrHash, TransparentStrEq>       g_RawPatches;
+static volatile LONG g_EnPackLoaded = 0;
+
+// Custom EN-style Cyrillic font pack (ed_custom_fonts.gfx)
+static std::vector<uint8_t> g_CustomFontGfxBytes;
+static bool                 g_CustomFontsActive = false;
 
 // Runtime toggles & auto-RU client detection (persisted in ed_loc_config.ini)
 static volatile LONG g_ClientIsRussian = -1; // -1=unknown, 0=non-RU, 1=RU
@@ -208,6 +233,8 @@ static volatile LONG g_CfgEnableLoc    = 1;  // :txt localization patch
 static volatile LONG g_CfgEnableRaw    = 1;  // 3D TextMesh + AS3 TextField raw patch
 static volatile LONG g_CfgAutoRuOnly   = 1;  // auto-disable RU text patches on non-RU client
 static volatile LONG g_CfgClampFov     = 1;  // curved-edge depth compensation for high FOV (keeps world FOV intact)
+static volatile LONG g_CfgUiLangEn     = 0;  // 0=RU (default), 1=EN (live swap via ed_loc_en.bin)
+static volatile LONG g_CfgCustomFonts  = 1;  // 1=use ed_custom_fonts.gfx (Telegrama+EuroCaps+Play/Jura) if present
 static float         g_UiCurveDeltaZ   = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
 static volatile LONG g_OverlayVisible  = 0; // starts hidden; press F6 to open (captures input exclusively)
 static int           g_OverlayX        = 16;
@@ -224,12 +251,14 @@ static SRWLOCK g_TrackedLock = SRWLOCK_INIT;
 static std::unordered_map<ResourceEntry*, TrackedLocEntry> g_TrackedEntries;
 
 static bool IsLocActive() {
+    if (g_CfgUiLangEn) return false;
     if (!g_CfgEnableLoc) return false;
     if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
     return true;
 }
 
 static bool IsRawActive() {
+    if (g_CfgUiLangEn) return false;
     if (!g_CfgEnableRaw) return false;
     if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
     return true;
@@ -245,6 +274,8 @@ static void SaveOverlayConfig() {
         fprintf(f, "auto_ru_only=%ld\n", g_CfgAutoRuOnly);
         fprintf(f, "ui_fov_fix=%ld\n", g_CfgClampFov);
         fprintf(f, "ui_fov_curve=%.3f\n", g_UiCurveDeltaZ);
+        fprintf(f, "ui_lang_en=%ld\n", g_CfgUiLangEn);
+        fprintf(f, "custom_fonts=%ld\n", g_CfgCustomFonts);
         fprintf(f, "overlay_x=%d\n", g_OverlayX);
         fprintf(f, "overlay_y=%d\n", g_OverlayY);
         fprintf(f, "hotkey_vk=%d\n", g_OverlayHotkeyVk);
@@ -266,6 +297,8 @@ static void LoadOverlayConfig() {
         else if (sscanf_s(line, "auto_ru_only=%d", &v) == 1) g_CfgAutoRuOnly = v ? 1 : 0;
         else if (sscanf_s(line, "ui_fov_fix=%d", &v) == 1) g_CfgClampFov = v ? 1 : 0;
         else if (sscanf_s(line, "ui_fov_curve=%f", &fv) == 1 && fv >= 0.0f && fv <= 0.6f) g_UiCurveDeltaZ = fv;
+        else if (sscanf_s(line, "ui_lang_en=%d", &v) == 1) g_CfgUiLangEn = v ? 1 : 0;
+        else if (sscanf_s(line, "custom_fonts=%d", &v) == 1) g_CfgCustomFonts = v ? 1 : 0;
         else if (sscanf_s(line, "overlay_x=%d", &v) == 1) g_OverlayX = v;
         else if (sscanf_s(line, "overlay_y=%d", &v) == 1) g_OverlayY = v;
         else if (sscanf_s(line, "hotkey_vk=%d", &v) == 1 && v >= 8 && v <= 254) g_OverlayHotkeyVk = v;
@@ -273,14 +306,23 @@ static void LoadOverlayConfig() {
     fclose(f);
 }
 
+static bool EnsureEnPackLoaded();
+
 static void ApplyLocActiveState() {
+    const bool enMode = (g_CfgUiLangEn != 0);
+    if (enMode) EnsureEnPackLoaded();
     const bool active = IsLocActive();
     AcquireSRWLockShared(&g_PatchDataLock);
     AcquireSRWLockShared(&g_TrackedLock);
     for (const auto& kv : g_TrackedEntries) {
         ResourceEntry* entry = kv.first;
         uint64_t targetPtr = kv.second.origPtr;
-        if (active) {
+        if (enMode) {
+            auto it = g_EnPatches.find(std::string_view(kv.second.key));
+            if (it != g_EnPatches.end()) {
+                targetPtr = reinterpret_cast<uint64_t>(it->second);
+            }
+        } else if (active) {
             auto it = g_LocPatches.find(std::string_view(kv.second.key));
             if (it != g_LocPatches.end()) {
                 targetPtr = reinterpret_cast<uint64_t>(it->second);
@@ -496,6 +538,90 @@ static bool LoadLocBinaryFile(const wchar_t* filename) {
     return true;
 }
 
+static bool EnsureEnPackLoaded() {
+    if (g_EnPackLoaded) return !g_EnPatches.empty();
+    AcquireSRWLockExclusive(&g_PatchDataLock);
+    if (g_EnPackLoaded) {
+        bool ok = !g_EnPatches.empty();
+        ReleaseSRWLockExclusive(&g_PatchDataLock);
+        return ok;
+    }
+
+    wchar_t path[MAX_PATH] = {};
+    if (GetSiblingPath(L"ed_loc_en.bin", path)) {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path, L"rb") == 0 && f) {
+            fseek(f, 0, SEEK_END);
+            long fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (fsz >= 12) {
+                std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+                if (fread(buf.data(), 1, buf.size(), f) == buf.size() &&
+                    memcmp(buf.data(), "EDLP", 4) == 0) {
+                    uint32_t version = 0, count = 0;
+                    memcpy(&version, buf.data() + 4, 4);
+                    memcpy(&count, buf.data() + 8, 4);
+                    if (version == 1) {
+                        g_EnPatches.reserve(count + 64);
+                        g_EnArena.ReserveHint(buf.size() + static_cast<size_t>(count) * 16);
+                        size_t pos = 12;
+                        size_t loaded = 0;
+                        for (uint32_t i = 0; i < count; ++i) {
+                            if (pos + 6 > buf.size()) break;
+                            uint16_t kLen = 0;
+                            uint32_t vLen = 0;
+                            memcpy(&kLen, buf.data() + pos, 2);
+                            memcpy(&vLen, buf.data() + pos + 2, 4);
+                            pos += 6;
+                            if (pos + kLen + vLen > buf.size()) break;
+                            const char* kPtr = reinterpret_cast<const char*>(buf.data() + pos);
+                            const char* vPtr = reinterpret_cast<const char*>(buf.data() + pos + kLen);
+                            pos += static_cast<size_t>(kLen) + static_cast<size_t>(vLen);
+                            auto* pt = g_EnArena.AllocPatchedText(vPtr, vLen);
+                            if (pt) {
+                                std::string_view interned = g_EnArena.InternKey(kPtr, kLen);
+                                if (!interned.empty()) {
+                                    g_EnPatches.emplace(interned, pt);
+                                    ++loaded;
+                                }
+                            }
+                        }
+                        LogMsg("[loc-en] Loaded %zu English UI strings from ed_loc_en.bin", loaded);
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+    InterlockedExchange(&g_EnPackLoaded, 1);
+    bool ok = !g_EnPatches.empty();
+    ReleaseSRWLockExclusive(&g_PatchDataLock);
+    return ok;
+}
+
+static void LoadCustomFontGfx() {
+    if (!g_CfgCustomFonts) return;
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(L"ed_custom_fonts.gfx", path)) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz >= 16) {
+        g_CustomFontGfxBytes.resize(static_cast<size_t>(fsz));
+        if (fread(g_CustomFontGfxBytes.data(), 1, g_CustomFontGfxBytes.size(), f) == g_CustomFontGfxBytes.size() &&
+            memcmp(g_CustomFontGfxBytes.data(), "CFX", 3) == 0) {
+            g_CustomFontsActive = true;
+            LogMsg("[font] Loaded ed_custom_fonts.gfx (%zu bytes, EN-style Telegrama+EuroCaps+Play/Jura)",
+                   g_CustomFontGfxBytes.size());
+        } else {
+            g_CustomFontGfxBytes.clear();
+        }
+    }
+    fclose(f);
+}
+
 static bool LoadLocJsonFile(const wchar_t* filename) {
     wchar_t path[MAX_PATH] = {};
     if (!GetSiblingPath(filename, path)) return false;
@@ -700,12 +826,17 @@ static void __fastcall Hook_RegisterScaleformLanguageData(ScaleformLanguageData*
     const bool isRu = (_stricmp(origLib, "fonts_cyrillic") == 0);
     InterlockedExchange(&g_ClientIsRussian, isRu ? 1 : 0);
 
-    LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s, libs=%u, maps=%u) -> fonts_cyrillic / Hypatia Sans Pro",
-           origLib, isRu ? "RU" : "non-RU",
-           orig ? orig->num_font_libs : 0,
-           orig ? orig->num_font_maps : 0);
-
-    g_OrigRegister(&g_CyrillicLangData);
+    if (g_CustomFontsActive) {
+        LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s) -> ed_custom_fonts.gfx (Euro Caps + Telegrama Render + Sintony/Play)",
+               origLib, isRu ? "RU" : "non-RU");
+        g_OrigRegister(&g_CustomFontLangData);
+    } else {
+        LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s, libs=%u, maps=%u) -> fonts_cyrillic / Hypatia Sans Pro",
+               origLib, isRu ? "RU" : "non-RU",
+               orig ? orig->num_font_libs : 0,
+               orig ? orig->num_font_maps : 0);
+        g_OrigRegister(&g_CyrillicLangData);
+    }
 
     // Re-evaluate auto_ru_only now that client language is known
     ApplyLocActiveState();
@@ -1288,6 +1419,47 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
     const size_t n = static_cast<size_t>(s->len);
     const char*  c = s->chars;
 
+    // Intercept fonts_cyrillic:gfx (or fonts_roman:gfx) to swap CFX bytes with ed_custom_fonts.gfx
+    if (g_CustomFontsActive &&
+        ((n == 18 && _strnicmp(c, "fonts_cyrillic:gfx", 18) == 0) ||
+         (n == 15 && _strnicmp(c, "fonts_roman:gfx", 15) == 0))) {
+        uint64_t rawPtr = entry->data_ptr;
+        if (rawPtr != 0 && (rawPtr & 3ULL) == 0) {
+            static volatile LONG s_SwappedGfx = 0;
+            if (InterlockedCompareExchange(&s_SwappedGfx, 1, 0) == 0) {
+                auto* base = reinterpret_cast<uint8_t*>(rawPtr);
+                // Scan first 64 bytes of FGDK:GFx4:gfx header for pointer to "CFX\x1b" + matching size
+                bool patched = false;
+                for (size_t off = 0; off <= 48; off += 8) {
+                    uint8_t* ptrCandidate = *reinterpret_cast<uint8_t**>(base + off);
+                    if (reinterpret_cast<uintptr_t>(ptrCandidate) > 0x10000000ULL &&
+                        !IsBadReadPtr(ptrCandidate, 8) &&
+                        memcmp(ptrCandidate, "CFX\x1b", 4) == 0) {
+                        *reinterpret_cast<uint8_t**>(base + off) = g_CustomFontGfxBytes.data();
+                        // Patch adjacent uint32 size field (either at off+8 or off-4/off-8)
+                        for (size_t sOff = 0; sOff <= 56; sOff += 4) {
+                            if (sOff == off || sOff == off + 4) continue;
+                            uint32_t v = *reinterpret_cast<uint32_t*>(base + sOff);
+                            if (v >= 100000 && v <= 500000) {
+                                *reinterpret_cast<uint32_t*>(base + sOff) = static_cast<uint32_t>(g_CustomFontGfxBytes.size());
+                                LogMsg("[font] Swapped '%.*s' CFX buffer (ptr@+0x%zx, size@+0x%zx: %u -> %zu bytes)",
+                                       static_cast<int>(n), c, off, sOff, v, g_CustomFontGfxBytes.size());
+                                patched = true;
+                                break;
+                            }
+                        }
+                        if (patched) break;
+                    }
+                }
+                if (!patched) {
+                    LogMsg("[font] Warning: could not locate CFX pointer inside '%.*s' header @ %p",
+                           static_cast<int>(n), c, base);
+                }
+            }
+        }
+        return entry;
+    }
+
     // Intercept DefaultExtendedCharacterSet:kerning
     if (n == 35 && memcmp(c, "DefaultExtendedCharacterSet:kerning", 35) == 0) {
         PatchKerningResourceIfNeeded(entry);
@@ -1314,26 +1486,35 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
         keyBuf[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 0x20) : ch;
     }
 
+    const bool enMode = (g_CfgUiLangEn != 0);
+    if (enMode && !g_EnPackLoaded) EnsureEnPackLoaded();
+
     AcquireSRWLockShared(&g_PatchDataLock);
-    auto it = g_LocPatches.find(std::string_view(keyBuf, keyLen));
-    PatchedText* pt = (it != g_LocPatches.end()) ? it->second : nullptr;
+    PatchedText* pt = nullptr;
+    if (enMode) {
+        auto it = g_EnPatches.find(std::string_view(keyBuf, keyLen));
+        if (it != g_EnPatches.end()) pt = it->second;
+    } else {
+        auto it = g_LocPatches.find(std::string_view(keyBuf, keyLen));
+        if (it != g_LocPatches.end()) pt = it->second;
+    }
     ReleaseSRWLockShared(&g_PatchDataLock);
 
-    if (pt) {
-        // Track original pointer once so live ON/OFF toggle can restore it cleanly
+    // Track every resolved :txt entry so live RU <-> EN switching works without restart
+    {
         AcquireSRWLockExclusive(&g_TrackedLock);
         auto trIt = g_TrackedEntries.find(entry);
         if (trIt == g_TrackedEntries.end()) {
             g_TrackedEntries.emplace(entry, TrackedLocEntry{ rawPtr, std::string(keyBuf, keyLen) });
         }
         ReleaseSRWLockExclusive(&g_TrackedLock);
+    }
 
-        if (IsLocActive()) {
-            uint64_t newPtr = reinterpret_cast<uint64_t>(pt);
-            if (rawPtr != newPtr) {
-                InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
-                                      static_cast<LONG64>(newPtr));
-            }
+    if (pt && (enMode || IsLocActive())) {
+        uint64_t newPtr = reinterpret_cast<uint64_t>(pt);
+        if (rawPtr != newPtr) {
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
+                                  static_cast<LONG64>(newPtr));
         }
     }
     return entry;
@@ -1378,11 +1559,17 @@ static void* __fastcall Hook_CreateFontHandle(
     const char* effectiveName = fontName;
     bool redirected = false;
 
-    if (fontName && fontName[0] &&
-        _stricmp(fontName, "Hypatia Sans Pro") != 0 &&
-        !IsIconOrSymbolFont(fontName)) {
-        effectiveName = "Hypatia Sans Pro";
-        redirected = true;
+    if (fontName && fontName[0] && !IsIconOrSymbolFont(fontName)) {
+        if (g_CustomFontsActive) {
+            // Preserve EN-style font hierarchy (Euro Caps / Telegrama Render / Sintony / Sintony Bold)
+            if (_stricmp(fontName, "Arial") == 0 || _stricmp(fontName, "Times New Roman") == 0) {
+                effectiveName = "Sintony";
+                redirected = true;
+            }
+        } else if (_stricmp(fontName, "Hypatia Sans Pro") != 0) {
+            effectiveName = "Hypatia Sans Pro";
+            redirected = true;
+        }
     }
 
     void* res = g_OrigCreateFontHandle(self, effectiveName, matchFontFlags, a4, a5, a6);
@@ -1424,7 +1611,11 @@ using AddFontDataResourceFn = void*(__fastcall*)(
     void* loadProc, void* outHandle, uint32_t* fontId, void* pFont);
 static Detour15              g_AddFontDataDetour;
 static AddFontDataResourceFn g_OrigAddFontData = nullptr;
-static void* volatile        g_HypatiaFontObj  = nullptr;
+static void* volatile        g_HypatiaFontObj     = nullptr;
+static void* volatile        g_CustomEuroCaps     = nullptr;
+static void* volatile        g_CustomSintony      = nullptr;
+static void* volatile        g_CustomSintonyBold  = nullptr;
+static void* volatile        g_CustomTelegrama    = nullptr;
 
 static void* __fastcall Hook_AddFontDataResource(
     void* loadProc, void* outHandle, uint32_t* fontId, void* pFont) {
@@ -1439,9 +1630,51 @@ static void* __fastcall Hook_AddFontDataResource(
     }
 
     if (name && name[0]) {
+        auto addRef = [](void* f) {
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(reinterpret_cast<uint8_t*>(f) + 8));
+        };
+
+        if (g_CustomFontsActive) {
+            // Capture our 4 custom Cyrillic fonts on first load (from ed_custom_fonts.gfx),
+            // then swap any subsequent broken embedded fonts in individual .gfx movies.
+            if (_stricmp(name, "Telegrama Render") == 0 && !g_CustomTelegrama) {
+                addRef(pFont); g_CustomTelegrama = pFont;
+                LogMsg("[fontdata] Captured custom Telegrama Render = %p", pFont);
+                return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+            }
+            if (_stricmp(name, "Euro Caps") == 0 && !g_CustomEuroCaps) {
+                addRef(pFont); g_CustomEuroCaps = pFont;
+                LogMsg("[fontdata] Captured custom Euro Caps = %p", pFont);
+                return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+            }
+            if (_stricmp(name, "Sintony Bold") == 0 && !g_CustomSintonyBold) {
+                addRef(pFont); g_CustomSintonyBold = pFont;
+                LogMsg("[fontdata] Captured custom Sintony Bold = %p", pFont);
+                return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+            }
+            if (_stricmp(name, "Sintony") == 0 && !g_CustomSintony) {
+                addRef(pFont); g_CustomSintony = pFont;
+                LogMsg("[fontdata] Captured custom Sintony = %p", pFont);
+                return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+            }
+            if (_stricmp(name, "Hypatia Sans Pro") == 0 && !g_HypatiaFontObj) {
+                addRef(pFont); g_HypatiaFontObj = pFont;
+                LogMsg("[fontdata] Captured custom Hypatia Sans Pro = %p", pFont);
+                return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+            }
+
+            void* effectiveFont = pFont;
+            if (!IsIconOrSymbolFont(name)) {
+                if (_stricmp(name, "Telegrama Render") == 0 && g_CustomTelegrama) effectiveFont = g_CustomTelegrama;
+                else if (_stricmp(name, "Euro Caps") == 0 && g_CustomEuroCaps) effectiveFont = g_CustomEuroCaps;
+                else if (_stricmp(name, "Sintony Bold") == 0 && g_CustomSintonyBold) effectiveFont = g_CustomSintonyBold;
+                else if (g_CustomSintony) effectiveFont = g_CustomSintony;
+            }
+            return g_OrigAddFontData(loadProc, outHandle, fontId, effectiveFont);
+        }
+
         if (_stricmp(name, "Hypatia Sans Pro") == 0 && !g_HypatiaFontObj) {
-            InterlockedIncrement(reinterpret_cast<volatile LONG*>(
-                reinterpret_cast<uint8_t*>(pFont) + 8));
+            addRef(pFont);
             g_HypatiaFontObj = pFont;
             LogMsg("[fontdata] Captured Hypatia Sans Pro Render::Font* = %p", pFont);
         }
@@ -1766,7 +1999,7 @@ static void ReloadAllPatches() {
 }
 
 static constexpr int kOvW = 296;
-static constexpr int kOvH = 244;
+static constexpr int kOvH = 292;
 static constexpr RECT kRcTitle   = { 1, 1, kOvW - 1, 25 };
 static constexpr RECT kRcChkLoc  = { 10, 52, kOvW - 10, 74 };
 static constexpr RECT kRcChkRaw  = { 10, 76, kOvW - 10, 98 };
@@ -1775,7 +2008,9 @@ static constexpr RECT kRcChkFov  = { 10, 124, kOvW - 10, 146 };
 static constexpr RECT kRcFovStep = { 10, 148, kOvW - 10, 170 };
 static constexpr RECT kRcFovDec  = { kOvW - 96, 148, kOvW - 68, 170 };
 static constexpr RECT kRcFovInc  = { kOvW - 38, 148, kOvW - 10, 170 };
-static constexpr RECT kRcBtnRel  = { 10, 178, 144, 206 };
+static constexpr RECT kRcLangRow = { 10, 172, kOvW - 10, 194 };
+static constexpr RECT kRcChkFont = { 10, 196, kOvW - 10, 218 };
+static constexpr RECT kRcBtnRel  = { 10, 226, 144, 254 };
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -1850,6 +2085,15 @@ static void ActivateOverlayItem(int idx, int dir = 0) {
             else { g_UiCurveDeltaZ = 0.15f; SaveOverlayConfig(); }
             break;
         case 5:
+            InterlockedExchange(&g_CfgUiLangEn, g_CfgUiLangEn ? 0 : 1);
+            ApplyLocActiveState();
+            SaveOverlayConfig();
+            break;
+        case 6:
+            InterlockedExchange(&g_CfgCustomFonts, g_CfgCustomFonts ? 0 : 1);
+            SaveOverlayConfig();
+            break;
+        case 7:
             ReloadAllPatches();
             break;
     }
@@ -1929,10 +2173,10 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         case WM_KEYDOWN: {
             if (wp == VK_UP) {
-                s_Selected = (s_Selected + 5) % 6;
+                s_Selected = (s_Selected + 7) % 8;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_DOWN) {
-                s_Selected = (s_Selected + 1) % 6;
+                s_Selected = (s_Selected + 1) % 8;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_LEFT) {
                 ActivateOverlayItem(s_Selected, -1);
@@ -1992,9 +2236,17 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             } else if (PtInRect(&kRcFovStep, pt)) {
                 s_Selected = 4;
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcBtnRel, pt)) {
+            } else if (PtInRect(&kRcLangRow, pt)) {
                 s_Selected = 5;
                 ActivateOverlayItem(5);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcChkFont, pt)) {
+                s_Selected = 6;
+                ActivateOverlayItem(6);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcBtnRel, pt)) {
+                s_Selected = 7;
+                ActivateOverlayItem(7);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2075,14 +2327,35 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             RECT rcStepVal = { kRcFovDec.left, kRcFovStep.top + 1, kRcFovInc.right, kRcFovStep.bottom };
             DrawTextW(hdc, valBuf, -1, &rcStepVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // Reload button (item #5)
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 5 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            // Live UI Language switcher row (item #5)
+            if (s_Selected == 5) {
+                RECT hi = { kRcLangRow.left - 4, kRcLangRow.top, kRcLangRow.right + 4, kRcLangRow.bottom };
+                HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+                FillRect(hdc, &hi, hiBg);
+                DeleteObject(hiBg);
+                RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+                HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+                FillRect(hdc, &bar, barBr);
+                DeleteObject(barBr);
+            }
+            SetTextColor(hdc, s_Selected == 5 ? RGB(255, 200, 130) : RGB(236, 240, 245));
+            RECT rcLangLbl = { kRcLangRow.left + 4, kRcLangRow.top + 1, kRcFovDec.left - 4, kRcLangRow.bottom };
+            DrawTextW(hdc, L"Язык UI (релог):", -1, &rcLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(hdc, g_CfgUiLangEn ? RGB(100, 200, 255) : RGB(255, 150, 50));
+            RECT rcLangVal = { kRcFovDec.left, kRcLangRow.top + 1, kRcFovInc.right, kRcLangRow.bottom };
+            DrawTextW(hdc, g_CfgUiLangEn ? L"‹ EN ›" : L"‹ RU ›", -1, &rcLangVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Custom EN-style font pack checkbox (item #6)
+            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, false, s_Selected == 6, L"Шрифт EN-стиль (рестарт)");
+
+            // Reload button (item #7)
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 7 ? RGB(64, 38, 16) : RGB(34, 42, 54));
             FillRect(hdc, &kRcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 5 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 7 ? RGB(255, 160, 50) : RGB(255, 113, 0));
             FrameRect(hdc, &kRcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 5 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            SetTextColor(hdc, s_Selected == 7 ? RGB(255, 220, 160) : RGB(240, 244, 248));
             RECT btnTxt = kRcBtnRel;
             DrawTextW(hdc, L"Обновить JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -2090,13 +2363,13 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 178, kOvW - 10, 206 };
+            RECT rcCnt = { 150, 226, kOvW - 10, 254 };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 214, kOvW - 10, 236 };
+            RECT rcHint = { 10, 262, kOvW - 10, 284 };
             DrawTextW(hdc, L"↑↓ выбор   ←→/Enter настр.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             EndPaint(hwnd, &ps);
@@ -2162,6 +2435,7 @@ static bool IsEliteDangerousProcess() {
 static void InstallHooks() {
     if (!IsEliteDangerousProcess()) return;
     LoadOverlayConfig();
+    LoadCustomFontGfx();
 
     HMODULE exeMod = GetModuleHandleW(nullptr);
     if (!exeMod) return;
