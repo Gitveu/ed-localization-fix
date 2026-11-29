@@ -96,7 +96,7 @@ Both font libraries reside inside **`\global\global.ovl`** (`Win64\09\95b6ccd261
 
 - `extracted/` — extracted localization dictionaries (`english_uk.json`, `russian_ru.json`).
 - `cyrillic-hook/` — C++20 proxy DLL (`XINPUT9_1_0.dll`), `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`.
-- Local-only (gitignored): `unpack_elite_loc.py`, `check_update.py`, `ovl/`, `fonts/`, `tools/`, `dist/`.
+- Local-only (gitignored): `ovl/`, `fonts/`, `tools/`, `dist/`.
 
 ---
 
@@ -210,6 +210,6 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 - **Unified version (`cyrillic-hook/version.h` + `version.rc`):** embedded in PE `VS_VERSION_INFO`, overlay title (`ED RU FIX v1.0.0`), `ed_cyrillic_font.log` header (with git hash and `EliteDangerous64.exe` version from `RT_VERSION`), `config_version=1`, and release zip name (`ed-ru-fix-v<ver>-ed<game>.zip`).
 - **Diagnostics and logging:** startup rotation (`ed_cyrillic_font.log` → `ed_cyrillic_font.prev.log`), `SRWLOCK` thread-safety, 512 KB session cap (bypassed by `[CRASH]`), co-located proxy DLL detection (`[init] Co-located proxy DLLs: ...`), always-visible hook counter (`13/13` or red warning `⚠ Hooks: X/13`), and optional `debug_dump=1` (`ed_raw_dump.log`).
 - **Overlay and DLL lifecycle:** `Auto / RU / EN` overlay language (`overlay_lang=0|1|2`), human-readable hotkey names (`MapVirtualKeyW` + `GetKeyNameTextW`), monitor work-area clamping (`ClampOverlayToMonitor`), and safe `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
-- **Update tooling (`check_update.py`, `unpack_elite_loc.py`, `validate_patches.py`):** `unpack_elite_loc.py` locates the RSA-2048 key by ASN.1 DER signature without hardcoded VAs; `check_update.py` unpacks fresh dictionaries, rebuilds `.bin` packs, and audits `ed_loc_patch.json`; `validate_patches.py` checks JSON integrity in CI and locally.
+- **Validation and CI (`validate_patches.py`, `.github/workflows/`):** `validate_patches.py` checks JSON integrity, UTF-8 without BOM, duplicates, and buffer size limits; `build-hook.yml` builds on `cyrillic-hook/**` changes and `release.yml` publishes release zips on `v*` tags.
 - **Engineer Homeworld fix (`Hook_LookupEngineerField`):** normalizes server-translated Russian system names (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) and logs any unmapped non-ASCII `Homeworld`.
 - **Crash logger (`CrashVehHandler`):** `AddVectoredExceptionHandler` logs fatal exceptions with `module+RVA`, registers, and 16 stack frames.

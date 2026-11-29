@@ -51,7 +51,7 @@ Compatible with a local `d3d11.dll` (EDHM UI, etc.): `XINPUT9_1_0.dll` does not 
 - The `ed_cyrillic_font.log` header records the mod version, git commit hash, `EliteDangerous64.exe` version, and co-located proxy DLLs (`[init] Co-located proxy DLLs: d3d11.dll`, etc.) to diagnose conflicts with EDHM UI / ReShade.
 - The overlay always displays the hook counter (`Hooks: 13/13`). If a game patch breaks any AOB pattern, a red warning `⚠ Hooks: X/13 (update mod!)` appears in the status bar.
 - To capture untranslated raw/3D strings, set `debug_dump=1` in `ed_loc_config.ini`: unique unpatched ASCII strings from `TextField` and `TextMesh` will be written to `ed_raw_dump.log`.
-- After a game patch, run `python check_update.py` from the repository root to locate the RSA key by signature, unpack fresh `EN`/`RU` dictionaries, rebuild `ed_loc_en.bin`/`ed_loc_ru.bin`, and audit `ed_loc_patch.json` for keys fixed or removed by Frontier.
+- Before committing JSON patch edits, run `python cyrillic-hook\validate_patches.py` to check syntax, duplicates, and buffer size limits.
 
 ## Building from source
 

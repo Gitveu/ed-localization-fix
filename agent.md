@@ -102,15 +102,14 @@
 
 Корень репозитория `ed-localization-fix`:
 
-- `unpack_elite_loc.py` — скрипт расшифровки `FREA` и извлечения `FGDK:Text:txt` из всех 6 языковых `.ovl`.
 - `extracted/` — извлечённые словари локализации (`ключ → UTF-8 текст`):
   - `extracted/english_uk.json` (179 164 строки)
   - `extracted/russian_ru.json` (178 945 строк)
-- `cyrillic-hook/` — исходники и конфиги прокси-DLL `XINPUT9_1_0.dll`.
+- `cyrillic-hook/` — исходники и ассеты прокси-DLL `XINPUT9_1_0.dll` (`xinput9_1_0.cpp`, `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
 - Локальные (не коммитятся, в `.gitignore`):
   - `ovl/` — расшифрованные `FRES` OVL-архивы (`global.ovl`, `english_uk.ovl`, `russian_ru.ovl`, и др.)
   - `fonts/` — извлечённые `fonts_roman.*` / `fonts_cyrillic.*` (`.gfx`, `.swf`)
-  - `tools/`, `terminal.rdc` — портативный RenderDoc и захваченный кадр 3D-терминала
+  - `tools/`, `dist/`, `terminal.rdc` — портативный RenderDoc, захваченный кадр 3D-терминала и локальные релизные архивы
 
 ---
 
@@ -368,9 +367,9 @@ struct ScaleformLanguageData {
   - Режим отлова непереведённых сырых строк (`debug_dump=1` в `ed_loc_config.ini`): уникальные непатченные ASCII-строки из `Hook_TextMeshEncode` и `TextField::textSet`/`htmlTextSet` дампируются в `ed_raw_dump.log`.
 - **Оверлей (`F6`) и жизненный цикл DLL:**
   - Автодетект и выбор языка оверлея (`overlay_lang=0|1|2`, `Auto / RU / EN`), человекочитаемые имена хоткеев (`MapVirtualKeyW` + `GetKeyNameTextW`), возврат позиции в рабочую область монитора (`ClampOverlayToMonitor()`), безопасный `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
-- **Проверка патчей игры (`check_update.py` + `unpack_elite_loc.py`):**
-  - `unpack_elite_loc.py` ищет RSA-2048 ключ по ASN.1 DER-сигнатуре без жёсткого `VA` и валидирует его на `FREA → FRES`.
-  - `check_update.py` распаковывает свежие словари `EN`/`RU`, пересобирает `ed_loc_en.bin` / `ed_loc_ru.bin` и аудитит `ed_loc_patch.json` (исправлено Frontier / удалено / изменился сток).
+- **Валидация патчей (`cyrillic-hook/validate_patches.py`) и CI (`.github/workflows/`):**
+  - `validate_patches.py` проверяет `ed_loc_patch.json` и `ed_raw_patch.json` на UTF-8 без BOM, дубликаты ключей, невидимые символы и лимиты буферов.
+  - `build-hook.yml` собирает `XINPUT9_1_0.dll` на `windows-latest` только при изменениях в `cyrillic-hook/**`; `release.yml` публикует готовый архив по тегам `v*`.
 - **Фикс инженера Bill Turner (`Hook_LookupEngineerField` `0x140E799A0`, AOB):** исправляет серверную подстановку локализованного названия родной системы (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) и логирует любые другие не-ASCII `Homeworld`.
 - **3D `TextMesh` нативная `Ъ`:** расширены таблицы (`74 → 78`, `0xCC → ячейка 86`), кернинг (`248 → 251`, `Ъ: -0.17f`) и синтез глифа `Ъ` из `Ь` + верхняя перекладина в `Hook_CreateTexture2D` с 2×2 box-фильтрацией mip-уровней `1..5`.
 - **`ed_loc_patch.json` (80 ключей):** Issue #84640, недостающие субтитры костюма Odyssey (`v01_suitfeedback_*`), `commonui_high/medium/low/depleted/buyarx/purchase/search`, унификация `Флотоносец`, восстановление `Lynx Highliner`, фикс дубля `location_system_name` (`"$#name;"`), единицы дистанции в `$TitleFont` (`св.с`, `ксв.с`, `а.е.`, `св.л.`, `ксв.л.`), `Чат голосового канала`, `Сверн.` и сокращение длинных модулей `Mk II`.
