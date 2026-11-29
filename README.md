@@ -11,12 +11,12 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/images/chat-before.jpg"><img src="docs/images/chat-before.jpg" alt="Чат до фикса" width="400"></a><br>
-      <sub><a href="docs/images/chat-before.jpg">Открыть в полном размере</a></sub>
+      <a href="docs/images/chat-before.png"><img src="docs/images/chat-before.png" alt="Чат до фикса" width="400"></a><br>
+      <sub><a href="docs/images/chat-before.png">Открыть в полном размере</a></sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/images/chat-after.jpg"><img src="docs/images/chat-after.jpg" alt="Чат после фикса" width="400"></a><br>
-      <sub><a href="docs/images/chat-after.jpg">Открыть в полном размере</a></sub>
+      <a href="docs/images/chat-after.png"><img src="docs/images/chat-after.png" alt="Чат после фикса" width="400"></a><br>
+      <sub><a href="docs/images/chat-after.png">Открыть в полном размере</a></sub>
     </td>
   </tr>
 </table>
@@ -40,12 +40,12 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/images/font-hypatia.jpg"><img src="docs/images/font-hypatia.jpg" alt="Шрифт Hypatia Sans Pro" width="440"></a><br>
-      <sub><a href="docs/images/font-hypatia.jpg">Открыть в полном размере</a></sub>
+      <a href="docs/images/font-hypatia.png"><img src="docs/images/font-hypatia.png" alt="Шрифт Hypatia Sans Pro" width="440"></a><br>
+      <sub><a href="docs/images/font-hypatia.png">Открыть в полном размере</a></sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/images/font-en-style.jpg"><img src="docs/images/font-en-style.jpg" alt="Шрифт EN-стиль" width="440"></a><br>
-      <sub><a href="docs/images/font-en-style.jpg">Открыть в полном размере</a></sub>
+      <a href="docs/images/font-en-style.png"><img src="docs/images/font-en-style.png" alt="Шрифт EN-стиль" width="440"></a><br>
+      <sub><a href="docs/images/font-en-style.png">Открыть в полном размере</a></sub>
     </td>
   </tr>
 </table>

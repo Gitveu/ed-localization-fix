@@ -11,12 +11,12 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/images/chat-before.jpg"><img src="docs/images/chat-before.jpg" alt="Chat before fix" width="400"></a><br>
-      <sub><a href="docs/images/chat-before.jpg">Full size</a></sub>
+      <a href="docs/images/chat-before.png"><img src="docs/images/chat-before.png" alt="Chat before fix" width="400"></a><br>
+      <sub><a href="docs/images/chat-before.png">Full size</a></sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/images/chat-after.jpg"><img src="docs/images/chat-after.jpg" alt="Chat after fix" width="400"></a><br>
-      <sub><a href="docs/images/chat-after.jpg">Full size</a></sub>
+      <a href="docs/images/chat-after.png"><img src="docs/images/chat-after.png" alt="Chat after fix" width="400"></a><br>
+      <sub><a href="docs/images/chat-after.png">Full size</a></sub>
     </td>
   </tr>
 </table>
@@ -40,12 +40,12 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/images/font-hypatia.jpg"><img src="docs/images/font-hypatia.jpg" alt="Hypatia Sans Pro font" width="440"></a><br>
-      <sub><a href="docs/images/font-hypatia.jpg">Full size</a></sub>
+      <a href="docs/images/font-hypatia.png"><img src="docs/images/font-hypatia.png" alt="Hypatia Sans Pro font" width="440"></a><br>
+      <sub><a href="docs/images/font-hypatia.png">Full size</a></sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/images/font-en-style.jpg"><img src="docs/images/font-en-style.jpg" alt="EN-style custom font" width="440"></a><br>
-      <sub><a href="docs/images/font-en-style.jpg">Full size</a></sub>
+      <a href="docs/images/font-en-style.png"><img src="docs/images/font-en-style.png" alt="EN-style custom font" width="440"></a><br>
+      <sub><a href="docs/images/font-en-style.png">Full size</a></sub>
     </td>
   </tr>
 </table>
