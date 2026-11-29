@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -206,6 +207,8 @@ static volatile LONG g_ClientIsRussian = -1; // -1=unknown, 0=non-RU, 1=RU
 static volatile LONG g_CfgEnableLoc    = 1;  // :txt localization patch
 static volatile LONG g_CfgEnableRaw    = 1;  // 3D TextMesh + AS3 TextField raw patch
 static volatile LONG g_CfgAutoRuOnly   = 1;  // auto-disable RU text patches on non-RU client
+static volatile LONG g_CfgClampFov     = 1;  // curved-edge depth compensation for high FOV (keeps world FOV intact)
+static float         g_UiCurveDeltaZ   = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
 static volatile LONG g_OverlayVisible  = 0; // starts hidden; press F6 to open (captures input exclusively)
 static int           g_OverlayX        = 16;
 static int           g_OverlayY        = 16;
@@ -240,6 +243,8 @@ static void SaveOverlayConfig() {
         fprintf(f, "enable_loc=%ld\n", g_CfgEnableLoc);
         fprintf(f, "enable_raw=%ld\n", g_CfgEnableRaw);
         fprintf(f, "auto_ru_only=%ld\n", g_CfgAutoRuOnly);
+        fprintf(f, "ui_fov_fix=%ld\n", g_CfgClampFov);
+        fprintf(f, "ui_fov_curve=%.3f\n", g_UiCurveDeltaZ);
         fprintf(f, "overlay_x=%d\n", g_OverlayX);
         fprintf(f, "overlay_y=%d\n", g_OverlayY);
         fprintf(f, "hotkey_vk=%d\n", g_OverlayHotkeyVk);
@@ -255,9 +260,12 @@ static void LoadOverlayConfig() {
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         int v = 0;
+        float fv = 0.0f;
         if (sscanf_s(line, "enable_loc=%d", &v) == 1) g_CfgEnableLoc = v ? 1 : 0;
         else if (sscanf_s(line, "enable_raw=%d", &v) == 1) g_CfgEnableRaw = v ? 1 : 0;
         else if (sscanf_s(line, "auto_ru_only=%d", &v) == 1) g_CfgAutoRuOnly = v ? 1 : 0;
+        else if (sscanf_s(line, "ui_fov_fix=%d", &v) == 1) g_CfgClampFov = v ? 1 : 0;
+        else if (sscanf_s(line, "ui_fov_curve=%f", &fv) == 1 && fv >= 0.0f && fv <= 0.6f) g_UiCurveDeltaZ = fv;
         else if (sscanf_s(line, "overlay_x=%d", &v) == 1) g_OverlayX = v;
         else if (sscanf_s(line, "overlay_y=%d", &v) == 1) g_OverlayY = v;
         else if (sscanf_s(line, "hotkey_vk=%d", &v) == 1 && v >= 8 && v <= 254) g_OverlayHotkeyVk = v;
@@ -1519,7 +1527,34 @@ static void FindTextFieldSettersInRdata(HMODULE mod, uint8_t*& outTextSet, uint8
 }
 
 // ============================================================================
-// Draggable Top-Left Elite-themed Win32 Overlay (F8 toggle, live switches,
+// Hook 6: ComputeUiFovOffsetMatrix (0x1445e74d0 in 4.4.2.1)
+// Stock engine translates 3D UI panels along Z using center distance d (1.10):
+//   dz = d * (tan(baseFov/2) / tan(actualFov/2) - 1)
+// Curved UI panels (Outfitting, Notifications, HUD) bend toward the camera at
+// their edges (z_edge = d - deltaZ, deltaZ ~ 0.15). At high FOV (75 / 110 deg)
+// using d instead of (d - deltaZ) pulls the curved edges too close, clipping
+// them off-screen.
+// Using d_eff = d - deltaZ makes the curved edges mathematically FOV-invariant:
+//   z_edge' = (d - deltaZ) * tan(baseFov/2) / tan(actualFov/2)
+// Works cleanly at ANY FOV (75 deg, 90 deg, 110 deg, 120 deg) without shrinking
+// panels into the center of the screen, and keeps world FOV untouched!
+// ============================================================================
+using UiFovOffsetMatrixFn = float*(__fastcall*)(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist);
+static Detour15            g_FovDetour;
+static UiFovOffsetMatrixFn g_OrigUiFovOffset = nullptr;
+
+static float* __fastcall Hook_UiFovOffsetMatrix(float* outMat, const float* baseFovRad, const float* actualFovRad, const float* dist) {
+    if (g_CfgClampFov && baseFovRad && actualFovRad && dist) {
+        if (*actualFovRad > *baseFovRad + 0.01f && *dist > g_UiCurveDeltaZ + 0.1f) {
+            float dEff = *dist - g_UiCurveDeltaZ;
+            return g_OrigUiFovOffset(outMat, baseFovRad, actualFovRad, &dEff);
+        }
+    }
+    return g_OrigUiFovOffset(outMat, baseFovRad, actualFovRad, dist);
+}
+
+// ============================================================================
+// Draggable Top-Left Elite-themed Win32 Overlay (F6 toggle, live switches,
 // auto-RU client detection, hot-reload JSON, saved in ed_loc_config.ini)
 // ============================================================================
 static void ReloadAllPatches() {
@@ -1535,12 +1570,13 @@ static void ReloadAllPatches() {
 }
 
 static constexpr int kOvW = 296;
-static constexpr int kOvH = 196;
+static constexpr int kOvH = 220;
 static constexpr RECT kRcTitle   = { 1, 1, kOvW - 1, 25 };
 static constexpr RECT kRcChkLoc  = { 10, 52, kOvW - 10, 74 };
 static constexpr RECT kRcChkRaw  = { 10, 76, kOvW - 10, 98 };
 static constexpr RECT kRcChkAuto = { 10, 100, kOvW - 10, 122 };
-static constexpr RECT kRcBtnRel  = { 10, 130, 144, 158 };
+static constexpr RECT kRcChkFov  = { 10, 124, kOvW - 10, 146 };
+static constexpr RECT kRcBtnRel  = { 10, 154, 144, 182 };
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -1597,6 +1633,10 @@ static void ActivateOverlayItem(int idx) {
             SaveOverlayConfig();
             break;
         case 3:
+            InterlockedExchange(&g_CfgClampFov, g_CfgClampFov ? 0 : 1);
+            SaveOverlayConfig();
+            break;
+        case 4:
             ReloadAllPatches();
             break;
     }
@@ -1676,10 +1716,10 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         case WM_KEYDOWN: {
             if (wp == VK_UP) {
-                s_Selected = (s_Selected + 3) % 4;
+                s_Selected = (s_Selected + 4) % 5;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_DOWN) {
-                s_Selected = (s_Selected + 1) % 4;
+                s_Selected = (s_Selected + 1) % 5;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_RETURN || wp == VK_SPACE) {
                 ActivateOverlayItem(s_Selected);
@@ -1718,9 +1758,13 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 s_Selected = 2;
                 ActivateOverlayItem(2);
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcBtnRel, pt)) {
+            } else if (PtInRect(&kRcChkFov, pt)) {
                 s_Selected = 3;
                 ActivateOverlayItem(3);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcBtnRel, pt)) {
+                s_Selected = 4;
+                ActivateOverlayItem(4);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1776,15 +1820,16 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, s_Selected == 0, L"Патч локализации (:txt)");
             DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, s_Selected == 1, L"3D-табло и сырые строки");
             DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2, L"Только для RU-клиента (авто)");
+            DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       s_Selected == 3, L"Фикс UI при высоком FOV");
 
             // Reload button
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 3 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 4 ? RGB(64, 38, 16) : RGB(34, 42, 54));
             FillRect(hdc, &kRcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 3 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 4 ? RGB(255, 160, 50) : RGB(255, 113, 0));
             FrameRect(hdc, &kRcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 3 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            SetTextColor(hdc, s_Selected == 4 ? RGB(255, 220, 160) : RGB(240, 244, 248));
             RECT btnTxt = kRcBtnRel;
             DrawTextW(hdc, L"Обновить JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -1792,13 +1837,13 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 130, kOvW - 10, 158 };
+            RECT rcCnt = { 150, 154, kOvW - 10, 182 };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 166, kOvW - 10, 188 };
+            RECT rcHint = { 10, 190, kOvW - 10, 212 };
             DrawTextW(hdc, L"↑↓ выбор   ←→/Enter перекл.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             EndPaint(hwnd, &ps);
@@ -2021,6 +2066,23 @@ static void InstallHooks() {
                 }
             }
         }
+
+        // 6. Hook ComputeUiFovOffsetMatrix (0x1445e74d0) for UI-only high-FOV fix
+        {
+            static const int16_t kUiFovPat[] = {
+                0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x40,
+                0x0f, 0x28, 0x05, -1, -1, -1, -1,
+                0x48, 0x8b, 0xf1, 0xf3, 0x0f, 0x59, 0x02, 0x48, 0x8d, 0x4c
+            };
+            if (uint8_t* addr = FindPattern(ts, kUiFovPat, sizeof(kUiFovPat) / sizeof(kUiFovPat[0]))) {
+                if (g_FovDetour.Install(addr, reinterpret_cast<void*>(&Hook_UiFovOffsetMatrix), 15)) {
+                    g_OrigUiFovOffset = reinterpret_cast<UiFovOffsetMatrixFn>(g_FovDetour.trampoline);
+                    LogMsg("[ui-fov] ComputeUiFovOffsetMatrix hook installed at %p", addr);
+                }
+            } else {
+                LogMsg("[ui-fov] ComputeUiFovOffsetMatrix pattern not found.");
+            }
+        }
     }
 }
 
@@ -2105,6 +2167,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         g_TextSetDetour.Restore();
         g_HtmlTextSetDetour.Restore();
         g_TextMeshEncodeDetour.Restore();
+        g_FovDetour.Restore();
     }
     return TRUE;
 }

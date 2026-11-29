@@ -298,6 +298,28 @@ struct ScaleformLanguageData {
 - **`ed_loc_patch.json` (12 ключей):**
   - 11 исправлений из Frontier Issue #84640 (`target_panel_drill_controls`, `target_panel_humanrecovery_controls`, `trade_cargo_panel_cap_label`, `info_frameshift_slowed_mass`, `info_merits_earned_short`, `mission_tipoff`, `operations_merccoins_weeklycap`, `operations_reward_merccoins_weeklycap`, `death_allowance`, `info_prejump_fuelstar_primary`, `mediumtransport01_ppjerome_tail1_name`),
   - `module_category_experimentalweaponstabiliser` → `"Стабилизаторы оружия"` (фикс обрезки стоковой 39-символьной строки `"Стабилизаторы экспериментального оружия"` в заголовке карточки снаряжения).
-- **`ed_raw_patch.json` (2 строки):**
-  - `"Mysterious Stranger"` → `"Таинственный Незнакомец"`
-  - `"Stronghold Carrier"` → `"Носитель-база"`
+- **`ed_raw_patch.json` (85 строк):**
+  - Серверные строки Scaleform (`"Mysterious Stranger"` → `"Таинственный Незнакомец"`, `"Stronghold Carrier"` → `"Носитель-база"`),
+  - Захардкоженные английские 3D-табло и вывески (`Hook_TextMeshEncode` `0x142881240`): фазы прыжка флотоносца (`CARRIER JUMP INITIATED`, `PHASE 1..8`, `JUMP NOMINAL`, статусы служб), таблички помещений флотоносца и поселений (`COMMAND DECK` → `КОМ. ПАЛУБА`, `SERVER ROOM A/B/C`, `CONTROL ROOM`, `DEPOT`, `UTILITY`, `BREAKER ROOM A/B`, `Operations` → `Операция` и др.).
+
+---
+
+## 14. Интерактивный оверлей (`F6`) и фикс UI при высоком FOV (`0x1445e74d0`)
+
+### Оверлей (`ed_loc_config.ini`)
+- Отдельное Win32 layered-окно (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`), показывается **только поверх активного окна `EliteDangerous64.exe`**, по умолчанию скрыто.
+- Горячая клавиша **`F6`** (настраивается `hotkey_vk=` в `ed_loc_config.ini`) открывает оверлей и **эксклюзивно перехватывает фокус клавиатуры** (`SetForegroundWindow`/`SetFocus`), блокируя утечку клавиш в игру. Навигация: `↑`/`↓` выбор, `←`/`→`/`Enter`/`Space` переключение, `Esc`/`F6`/клик снаружи — закрытие и возврат фокуса в игру.
+- Переключатели в реальном времени:
+  - `Патч локализации (:txt)` — мгновенно подменяет/возвращает `ResourceEntry::data_ptr` через `g_TrackedEntries`.
+  - `3D-табло и сырые строки` — вкл/выкл `ed_raw_patch.json`.
+  - `Только для RU-клиента (авто)` — автодетект `fonts_cyrillic` vs `fonts_roman` в `RegisterScaleformLanguageData`.
+  - `Фикс UI при высоком FOV` — вкл/выкл компенсацию кривизны UI-панелей (`ui_fov_fix=1`, `ui_fov_curve=0.150`).
+  - `Обновить JSON` — горячая перезагрузка `ed_loc_patch.json` и `ed_raw_patch.json` без перезапуска игры.
+
+### Фикс обрезания UI при кастомном FOV (`75°` корабль / `110°` пешком)
+- **Причина:** функция **`ComputeUiFovOffsetMatrix`** (`0x1445e74d0`, вызывается из `0x1445575ab` и `0x1447cb51c`) двигает 3D/Scaleform UI-панели вперёд к камере по центру $d = 1.10$:
+  $$dz = d \cdot \left(\frac{\tan(56.249^\circ / 2)}{\tan(\text{FOV} / 2)} - 1\right)$$
+  У изогнутых (вогнутых) панелей (`Outfitting`, `Notifications`, `HUD`) края выгнуты вперёд к камере ($z_{\text{edge}} = d - \Delta z$, $\Delta z \approx 0.15$). При кастомном `FOV > 60°` сдвиг по $d$ придвигает изогнутые края слишком близко и они улетают за край экрана.
+- **Решение (`Hook_UiFovOffsetMatrix`, AOB-поиск без жёстких RVA):**
+  - При `actualFovRad > baseFovRad` передаёт в оригинал эффективную глубину края $d_{\text{eff}} = d - \Delta z$ (`g_UiCurveDeltaZ = 0.15f`).
+  - В перспективной проекции $\tan(\text{FOV}/2)$ на краях полностью сокращается при **любом** FOV (`75°`, `90°`, `110°`, `120°`), при этом **мировая камера остаётся полностью нетронутой**, плоское Главное меню не сжимается к центру, а Снаряжение и красные/жёлтые уведомления полностью влезают в экран.
