@@ -10,8 +10,14 @@
     <th width="50%">После фикса</th>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/chat-before.jpg" alt="Чат до фикса" width="400"></td>
-    <td width="50%" align="center"><img src="docs/images/chat-after.jpg" alt="Чат после фикса" width="400"></td>
+    <td width="50%" align="center">
+      <a href="docs/images/chat-before.jpg"><img src="docs/images/chat-before.jpg" alt="Чат до фикса" width="400"></a><br>
+      <sub><a href="docs/images/chat-before.jpg">Открыть в полном размере</a></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/images/chat-after.jpg"><img src="docs/images/chat-after.jpg" alt="Чат после фикса" width="400"></a><br>
+      <sub><a href="docs/images/chat-after.jpg">Открыть в полном размере</a></sub>
+    </td>
   </tr>
 </table>
 
@@ -33,8 +39,14 @@
     <th width="50%">EN-стиль (<code>ed_custom_fonts.gfx</code>)</th>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/font-hypatia.jpg" alt="Шрифт Hypatia Sans Pro" width="440"></td>
-    <td width="50%" align="center"><img src="docs/images/font-en-style.jpg" alt="Шрифт EN-стиль" width="440"></td>
+    <td width="50%" align="center">
+      <a href="docs/images/font-hypatia.jpg"><img src="docs/images/font-hypatia.jpg" alt="Шрифт Hypatia Sans Pro" width="440"></a><br>
+      <sub><a href="docs/images/font-hypatia.jpg">Открыть в полном размере</a></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/images/font-en-style.jpg"><img src="docs/images/font-en-style.jpg" alt="Шрифт EN-стиль" width="440"></a><br>
+      <sub><a href="docs/images/font-en-style.jpg">Открыть в полном размере</a></sub>
+    </td>
   </tr>
 </table>
 

@@ -10,8 +10,14 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
     <th width="50%">After</th>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/chat-before.jpg" alt="Chat before fix" width="400"></td>
-    <td width="50%" align="center"><img src="docs/images/chat-after.jpg" alt="Chat after fix" width="400"></td>
+    <td width="50%" align="center">
+      <a href="docs/images/chat-before.jpg"><img src="docs/images/chat-before.jpg" alt="Chat before fix" width="400"></a><br>
+      <sub><a href="docs/images/chat-before.jpg">Full size</a></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/images/chat-after.jpg"><img src="docs/images/chat-after.jpg" alt="Chat after fix" width="400"></a><br>
+      <sub><a href="docs/images/chat-after.jpg">Full size</a></sub>
+    </td>
   </tr>
 </table>
 
@@ -33,8 +39,14 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
     <th width="50%">EN-style (<code>ed_custom_fonts.gfx</code>)</th>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/font-hypatia.jpg" alt="Hypatia Sans Pro font" width="440"></td>
-    <td width="50%" align="center"><img src="docs/images/font-en-style.jpg" alt="EN-style custom font" width="440"></td>
+    <td width="50%" align="center">
+      <a href="docs/images/font-hypatia.jpg"><img src="docs/images/font-hypatia.jpg" alt="Hypatia Sans Pro font" width="440"></a><br>
+      <sub><a href="docs/images/font-hypatia.jpg">Full size</a></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/images/font-en-style.jpg"><img src="docs/images/font-en-style.jpg" alt="EN-style custom font" width="440"></a><br>
+      <sub><a href="docs/images/font-en-style.jpg">Full size</a></sub>
+    </td>
   </tr>
 </table>
 
