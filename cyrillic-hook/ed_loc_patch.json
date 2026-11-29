@@ -22,5 +22,10 @@
   "commonui_purchase": "Купить",
   "commonui_search": "Поиск",
   "info_fss_planetary_mining_resources": "Залежи минералов",
-  "roleswitch_button_rigs": "Буровые"
+  "roleswitch_button_rigs": "Буровые",
+  "mediumtransport01_name": "Lynx Highliner",
+  "mediumtransport01_info": "Компания Zorgon Peterson расширяет свое присутствие на рынке пассажирских лайнеров и представляет Lynx Highliner. Этот корабль среднего класса обладает впечатляющей вместимостью пассажиров, выдающейся дальностью прыжка и отличной максимальной скоростью при полете по прямой. Кроме того, Lynx Highliner отличается неожиданно высокой прочностью: его надежная система защиты обеспечивает эффективное противодействие внешним угрозам.\n\nLynx Highliner рассчитан на посадочные площадки среднего размера.",
+  "mediumtransport01_nx_fueltank_info": "Топливный бак для Lynx Highliner (информация)",
+  "paintjob_mediumtransport01_metallic_chrome_longname": "Lynx Highliner - хром",
+  "paintjob_mediumtransport01_metallic2_chrome_longname": "Lynx Highliner - хромированный"
 }
