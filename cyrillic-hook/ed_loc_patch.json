@@ -10,5 +10,8 @@
   "death_allowance": "Лимит",
   "info_prejump_fuelstar_primary": "Основная",
   "mediumtransport01_ppjerome_tail1_name": "Знамя Джерома",
-  "module_category_experimentalweaponstabiliser": "Стабилизаторы оружия"
+  "module_category_experimentalweaponstabiliser": "Стабилизаторы оружия",
+  "station_services_fleet_carrier_mangement": "Меню флотоносца",
+  "sa_carrier_warpseat_captain_name": "Меню флотоносца",
+  "int_panel_carriermanagement": "Меню флотоносца"
 }

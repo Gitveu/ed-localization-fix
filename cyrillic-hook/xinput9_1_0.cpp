@@ -197,8 +197,98 @@ private:
 };
 
 static LocArena g_LocArena;
+static SRWLOCK  g_PatchDataLock = SRWLOCK_INIT;
 static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_LocPatches;
 static std::unordered_map<std::string, std::string, TransparentStrHash, TransparentStrEq>       g_RawPatches;
+
+// Runtime toggles & auto-RU client detection (persisted in ed_loc_config.ini)
+static volatile LONG g_ClientIsRussian = -1; // -1=unknown, 0=non-RU, 1=RU
+static volatile LONG g_CfgEnableLoc    = 1;  // :txt localization patch
+static volatile LONG g_CfgEnableRaw    = 1;  // 3D TextMesh + AS3 TextField raw patch
+static volatile LONG g_CfgAutoRuOnly   = 1;  // auto-disable RU text patches on non-RU client
+static volatile LONG g_OverlayVisible  = 0; // starts hidden; press F6 to open (captures input exclusively)
+static int           g_OverlayX        = 16;
+static int           g_OverlayY        = 16;
+static int           g_OverlayHotkeyVk = VK_F6; // default F6 (configurable via hotkey_vk in ed_loc_config.ini)
+static HWND          g_OverlayHwnd     = nullptr;
+static HWND          g_GameHwnd        = nullptr;
+
+struct TrackedLocEntry {
+    uint64_t    origPtr = 0;
+    std::string key;
+};
+static SRWLOCK g_TrackedLock = SRWLOCK_INIT;
+static std::unordered_map<ResourceEntry*, TrackedLocEntry> g_TrackedEntries;
+
+static bool IsLocActive() {
+    if (!g_CfgEnableLoc) return false;
+    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
+    return true;
+}
+
+static bool IsRawActive() {
+    if (!g_CfgEnableRaw) return false;
+    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0) return false;
+    return true;
+}
+
+static void SaveOverlayConfig() {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(L"ed_loc_config.ini", path)) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"wb") == 0 && f) {
+        fprintf(f, "enable_loc=%ld\n", g_CfgEnableLoc);
+        fprintf(f, "enable_raw=%ld\n", g_CfgEnableRaw);
+        fprintf(f, "auto_ru_only=%ld\n", g_CfgAutoRuOnly);
+        fprintf(f, "overlay_x=%d\n", g_OverlayX);
+        fprintf(f, "overlay_y=%d\n", g_OverlayY);
+        fprintf(f, "hotkey_vk=%d\n", g_OverlayHotkeyVk);
+        fclose(f);
+    }
+}
+
+static void LoadOverlayConfig() {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetSiblingPath(L"ed_loc_config.ini", path)) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        int v = 0;
+        if (sscanf_s(line, "enable_loc=%d", &v) == 1) g_CfgEnableLoc = v ? 1 : 0;
+        else if (sscanf_s(line, "enable_raw=%d", &v) == 1) g_CfgEnableRaw = v ? 1 : 0;
+        else if (sscanf_s(line, "auto_ru_only=%d", &v) == 1) g_CfgAutoRuOnly = v ? 1 : 0;
+        else if (sscanf_s(line, "overlay_x=%d", &v) == 1) g_OverlayX = v;
+        else if (sscanf_s(line, "overlay_y=%d", &v) == 1) g_OverlayY = v;
+        else if (sscanf_s(line, "hotkey_vk=%d", &v) == 1 && v >= 8 && v <= 254) g_OverlayHotkeyVk = v;
+    }
+    fclose(f);
+}
+
+static void ApplyLocActiveState() {
+    const bool active = IsLocActive();
+    AcquireSRWLockShared(&g_PatchDataLock);
+    AcquireSRWLockShared(&g_TrackedLock);
+    for (const auto& kv : g_TrackedEntries) {
+        ResourceEntry* entry = kv.first;
+        uint64_t targetPtr = kv.second.origPtr;
+        if (active) {
+            auto it = g_LocPatches.find(std::string_view(kv.second.key));
+            if (it != g_LocPatches.end()) {
+                targetPtr = reinterpret_cast<uint64_t>(it->second);
+            }
+        }
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
+                              static_cast<LONG64>(targetPtr));
+    }
+    ReleaseSRWLockShared(&g_TrackedLock);
+    ReleaseSRWLockShared(&g_PatchDataLock);
+}
+
+static void RefreshOverlayUi() {
+    HWND h = g_OverlayHwnd;
+    if (h) InvalidateRect(h, nullptr, FALSE);
+}
 
 static void SkipWs(const char*& p, const char* end);
 static bool ParseJsonString(const char*& p, const char* end, std::string& out);
@@ -599,12 +689,19 @@ static void __fastcall Hook_RegisterScaleformLanguageData(ScaleformLanguageData*
     const char* origLib = (orig && orig->font_libs && orig->num_font_libs > 0 && orig->font_libs[0])
                               ? orig->font_libs[0]
                               : "<null>";
-    LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (libs=%u, maps=%u) -> fonts_cyrillic / Hypatia Sans Pro",
-           origLib,
+    const bool isRu = (_stricmp(origLib, "fonts_cyrillic") == 0);
+    InterlockedExchange(&g_ClientIsRussian, isRu ? 1 : 0);
+
+    LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s, libs=%u, maps=%u) -> fonts_cyrillic / Hypatia Sans Pro",
+           origLib, isRu ? "RU" : "non-RU",
            orig ? orig->num_font_libs : 0,
            orig ? orig->num_font_maps : 0);
 
     g_OrigRegister(&g_CyrillicLangData);
+
+    // Re-evaluate auto_ru_only now that client language is known
+    ApplyLocActiveState();
+    RefreshOverlayUi();
 
     // One-shot registration; restore original .text bytes immediately
     g_FontDetour.Restore();
@@ -714,20 +811,32 @@ static void PatchKerningResourceIfNeeded(ResourceEntry* entry) {
     const uint32_t origCount = res->entryCount;
     memcpy(g_PatchedKerning, res->entries, origCount * sizeof(KerningEntry));
 
-    // Tune overly wide Cyrillic left-pad kerning (all glyphs are right-aligned in 128x128 cells)
+    // Tune Cyrillic kerning against actual atlas leftPad (all glyphs are right-aligned in 128x128 cells,
+    // reference 'M' has leftPad=29 -> kerning=0.00):
+    // fixes both wide gaps (Б, З, К, Ч, Э, Я) and overlaps on wide letters (Ю, Щ, Ш, Ж, Д)
     for (uint32_t i = 0; i < origCount; ++i) {
         const char* u = g_PatchedKerning[i].utf8;
         if (!u) continue;
         if (strcmp(u, "\xD0\x91") == 0) { // Б (leftPad=70, was -0.10)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.24f;
+        } else if (strcmp(u, "\xD0\x94") == 0) { // Д (leftPad=42, was -0.15)
+            g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.09f;
+        } else if (strcmp(u, "\xD0\x96") == 0) { // Ж (leftPad=34, was -0.15)
+            g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.03f;
         } else if (strcmp(u, "\xD0\x97") == 0) { // З (leftPad=67, was -0.15)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.23f;
         } else if (strcmp(u, "\xD0\x9A") == 0) { // К (leftPad=68, was -0.15)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.24f;
         } else if (strcmp(u, "\xD0\xA7") == 0) { // Ч (leftPad=64, was -0.15)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.22f;
+        } else if (strcmp(u, "\xD0\xA8") == 0) { // Ш (leftPad=33, was -0.10)
+            g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.02f;
+        } else if (strcmp(u, "\xD0\xA9") == 0) { // Щ (leftPad=24, was -0.10)
+            g_PatchedKerning[i].left = g_PatchedKerning[i].right = +0.04f;
         } else if (strcmp(u, "\xD0\xAD") == 0) { // Э (leftPad=63, was -0.15)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.21f;
+        } else if (strcmp(u, "\xD0\xAE") == 0) { // Ю (leftPad=27, was -0.15 -> overlapped previous char!)
+            g_PatchedKerning[i].left = g_PatchedKerning[i].right = +0.02f;
         } else if (strcmp(u, "\xD0\xAF") == 0) { // Я (leftPad=63, was -0.18)
             g_PatchedKerning[i].left = g_PatchedKerning[i].right = -0.21f;
         }
@@ -756,7 +865,83 @@ static D3D11CreateDeviceFn g_OrigD3D11CreateDevice = nullptr;
 static CreateTexture2DFn   g_OrigCreateTexture2D   = nullptr;
 static void**              g_HookedDeviceVtbl      = nullptr;
 
-static uint8_t Bc4BlockMaxPixel(const uint8_t* blk) {
+// Hook 5b: TextMesh UTF-8 -> single-byte encoder (0x142881240 in 4.4.2.1)
+// Translates hardcoded English 3D TextMesh strings (e.g. Carrier Jump wall display)
+// via ed_raw_patch.json and logs unseen jump-related TextMesh strings once.
+using TextMeshEncodeFn = CobraString**(__fastcall*)(CobraString** outStr, CobraString** inStr);
+static Detour15         g_TextMeshEncodeDetour;
+static TextMeshEncodeFn g_OrigTextMeshEncode = nullptr;
+static SRWLOCK          g_SeenTmStrLock = SRWLOCK_INIT;
+static std::unordered_set<std::string> g_SeenTmStr;
+
+static CobraString** __fastcall Hook_TextMeshEncode(CobraString** outStr, CobraString** inStr) {
+    if (inStr && *inStr && IsRawActive()) {
+        CobraString* s = *inStr;
+        if (s->len > 2 && s->len < 256) {
+            std::string_view sv(s->chars, static_cast<size_t>(s->len));
+            std::string matchedVal;
+            bool found = false;
+            AcquireSRWLockShared(&g_PatchDataLock);
+            if (!g_RawPatches.empty()) {
+                auto it = g_RawPatches.find(sv);
+                char upperBuf[256];
+                bool hasLower = false;
+                if (it == g_RawPatches.end()) {
+                    for (size_t i = 0; i < sv.size(); ++i) {
+                        char ch = sv[i];
+                        if (ch >= 'a' && ch <= 'z') {
+                            upperBuf[i] = static_cast<char>(ch - 0x20);
+                            hasLower = true;
+                        } else {
+                            upperBuf[i] = ch;
+                        }
+                    }
+                    if (hasLower) {
+                        it = g_RawPatches.find(std::string_view(upperBuf, sv.size()));
+                    }
+                }
+                if (it != g_RawPatches.end() && it->second.size() < 480) {
+                    matchedVal = it->second;
+                    found = true;
+                } else {
+                    std::string_view up(hasLower ? upperBuf : sv.data(), sv.size());
+                    if (up.find("PHASE") != std::string_view::npos ||
+                        up.find("JUMP") != std::string_view::npos ||
+                        up.find("LOCKDOWN") != std::string_view::npos ||
+                        up.find("PORTAL") != std::string_view::npos ||
+                        up.find("HYPER") != std::string_view::npos ||
+                        up.find("DEPART") != std::string_view::npos) {
+                        std::string logKey = std::string("tm:") + std::string(sv);
+                        bool isNew = false;
+                        AcquireSRWLockExclusive(&g_SeenTmStrLock);
+                        isNew = g_SeenTmStr.emplace(logKey).second;
+                        ReleaseSRWLockExclusive(&g_SeenTmStrLock);
+                        if (isNew) {
+                            LogMsg("[textmesh-str] Unpatched 3D string: '%.*s'",
+                                   static_cast<int>(sv.size()), sv.data());
+                        }
+                    }
+                }
+            }
+            ReleaseSRWLockShared(&g_PatchDataLock);
+
+            if (found) {
+                alignas(8) uint8_t fakeBuf[512];
+                auto* fake = reinterpret_cast<CobraString*>(fakeBuf);
+                fake->len = matchedVal.size();
+                fake->cap = matchedVal.size();
+                fake->refcount = 1;
+                memcpy(fake->chars, matchedVal.data(), matchedVal.size());
+                fake->chars[matchedVal.size()] = '\0';
+                CobraString* pFake = fake;
+                return g_OrigTextMeshEncode(outStr, &pFake);
+            }
+        }
+    }
+    return g_OrigTextMeshEncode(outStr, inStr);
+}
+
+static void DecodeBc4Block(const uint8_t* blk, uint8_t out16[16]) {
     const uint8_t r0 = blk[0];
     const uint8_t r1 = blk[1];
     uint8_t pal[8];
@@ -773,10 +958,55 @@ static uint8_t Bc4BlockMaxPixel(const uint8_t* blk) {
     }
     uint64_t bits = 0;
     memcpy(&bits, blk + 2, 6);
+    for (int i = 0; i < 16; ++i) {
+        out16[i] = pal[(bits >> (i * 3)) & 7];
+    }
+}
+
+static void EncodeBc4Block(const uint8_t in16[16], uint8_t outBlk[8]) {
+    uint8_t mn = 255, mx = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (in16[i] < mn) mn = in16[i];
+        if (in16[i] > mx) mx = in16[i];
+    }
+    if (mn == mx) {
+        outBlk[0] = mx;
+        outBlk[1] = mx;
+        memset(outBlk + 2, 0, 6);
+        return;
+    }
+    // r0 > r1 -> 8-level linear ramp: pal[0]=r0, pal[1]=r1, pal[2..7]=6..1/7
+    outBlk[0] = mx;
+    outBlk[1] = mn;
+    uint8_t pal[8];
+    pal[0] = mx;
+    pal[1] = mn;
+    for (int i = 0; i < 6; ++i) {
+        pal[2 + i] = static_cast<uint8_t>(((6 - i) * mx + (1 + i) * mn + 3) / 7);
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 16; ++i) {
+        int bestIdx = 0;
+        int bestErr = 999;
+        for (int k = 0; k < 8; ++k) {
+            int err = static_cast<int>(in16[i]) - static_cast<int>(pal[k]);
+            if (err < 0) err = -err;
+            if (err < bestErr) {
+                bestErr = err;
+                bestIdx = k;
+            }
+        }
+        bits |= (static_cast<uint64_t>(bestIdx) << (i * 3));
+    }
+    memcpy(outBlk + 2, &bits, 6);
+}
+
+static uint8_t Bc4BlockMaxPixel(const uint8_t* blk) {
+    uint8_t px[16];
+    DecodeBc4Block(blk, px);
     uint8_t mx = 0;
     for (int i = 0; i < 16; ++i) {
-        uint8_t v = pal[(bits >> (i * 3)) & 7];
-        if (v > mx) mx = v;
+        if (px[i] > mx) mx = px[i];
     }
     return mx;
 }
@@ -812,11 +1042,60 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
         IsEuroCaps3DFontAtlas(pInit[0])) {
 
         D3D11_SUBRES_DATA_MIN modInit[16] = {};
-        uint8_t* tmpBufs[5] = {};
+        uint8_t* tmpBufs[6] = {};
         memcpy(modInit, pInit, pDesc->MipLevels * sizeof(D3D11_SUBRES_DATA_MIN));
 
-        const uint32_t mipsToPatch = (pDesc->MipLevels < 5) ? pDesc->MipLevels : 5;
-        for (uint32_t m = 0; m < mipsToPatch; ++m) {
+        // Mip 0: exact raw BC4 block copy of 'Ь' part of cell 81 ('Ы', bx=12..26) -> cell 85 (bx=17..31)
+        std::vector<uint8_t> cellImg(128 * 128, 0);
+        if (pInit[0].pSysMem) {
+            const uint32_t pitch0 = pInit[0].SysMemPitch;
+            const size_t sz0 = static_cast<size_t>(512) * pitch0;
+            auto* buf0 = static_cast<uint8_t*>(malloc(sz0));
+            if (buf0) {
+                memcpy(buf0, pInit[0].pSysMem, sz0);
+                const uint32_t src_bx0 = 1u * 32u;
+                const uint32_t dst_bx0 = 5u * 32u;
+                const uint32_t by0     = 10u * 32u;
+                for (uint32_t by = 0; by < 32; ++by) {
+                    uint8_t* row = buf0 + static_cast<size_t>(by0 + by) * pitch0;
+                    for (uint32_t bx = 12; bx < 27; ++bx) {
+                        uint8_t* dstBlk = row + (dst_bx0 + bx + 5) * 8;
+                        memcpy(dstBlk, row + (src_bx0 + bx) * 8, 8);
+                    }
+                    // Decode full 128x128 cell 85 for clean mipmap generation
+                    for (uint32_t bx = 0; bx < 32; ++bx) {
+                        uint8_t px[16];
+                        DecodeBc4Block(row + (dst_bx0 + bx) * 8, px);
+                        for (uint32_t py = 0; py < 4; ++py) {
+                            for (uint32_t pxi = 0; pxi < 4; ++pxi) {
+                                cellImg[(by * 4 + py) * 128 + (bx * 4 + pxi)] = px[py * 4 + pxi];
+                            }
+                        }
+                    }
+                }
+                tmpBufs[0] = buf0;
+                modInit[0].pSysMem = buf0;
+            }
+        }
+
+        // Mips 1..5 (64x64 down to 4x4 per cell): 2x2 box downsample + clean BC4 encode
+        const uint32_t mipsToPatch = (pDesc->MipLevels < 6) ? pDesc->MipLevels : 6;
+        uint32_t curDim = 128;
+        for (uint32_t m = 1; m < mipsToPatch; ++m) {
+            const uint32_t nextDim = curDim >> 1;
+            std::vector<uint8_t> nextImg(nextDim * nextDim, 0);
+            for (uint32_t y = 0; y < nextDim; ++y) {
+                for (uint32_t x = 0; x < nextDim; ++x) {
+                    uint32_t s = cellImg[(y * 2) * curDim + (x * 2)] +
+                                 cellImg[(y * 2) * curDim + (x * 2 + 1)] +
+                                 cellImg[(y * 2 + 1) * curDim + (x * 2)] +
+                                 cellImg[(y * 2 + 1) * curDim + (x * 2 + 1)];
+                    nextImg[y * nextDim + x] = static_cast<uint8_t>((s + 2) >> 2);
+                }
+            }
+            cellImg.swap(nextImg);
+            curDim = nextDim;
+
             if (!pInit[m].pSysMem) continue;
             const uint32_t bh = (2048u >> m) / 4u;
             const uint32_t pitch = pInit[m].SysMemPitch;
@@ -825,22 +1104,19 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
             if (!buf) continue;
             memcpy(buf, pInit[m].pSysMem, sz);
 
-            const uint32_t cb      = 32u >> m;
-            const uint32_t src_bx0 = 1u * cb;
+            const uint32_t cb = curDim / 4u; // 16, 8, 4, 2, 1
             const uint32_t dst_bx0 = 5u * cb;
             const uint32_t by0     = 10u * cb;
-            const uint32_t xStart  = 12u >> m;
-            const uint32_t xEnd    = 27u >> m;
-            const uint32_t xShift  = (m == 0) ? 5u : (m == 1) ? 2u : 1u;
-
             for (uint32_t by = 0; by < cb; ++by) {
                 uint8_t* row = buf + static_cast<size_t>(by0 + by) * pitch;
-                for (uint32_t bx = xStart; bx < xEnd; ++bx) {
-                    const uint32_t dstBx = bx + xShift;
-                    if (dstBx < cb) {
-                        memcpy(row + (dst_bx0 + dstBx) * 8,
-                               row + (src_bx0 + bx) * 8, 8);
+                for (uint32_t bx = 0; bx < cb; ++bx) {
+                    uint8_t blkPx[16];
+                    for (uint32_t py = 0; py < 4; ++py) {
+                        for (uint32_t pxi = 0; pxi < 4; ++pxi) {
+                            blkPx[py * 4 + pxi] = cellImg[(by * 4 + py) * curDim + (bx * 4 + pxi)];
+                        }
                     }
+                    EncodeBc4Block(blkPx, row + (dst_bx0 + bx) * 8);
                 }
             }
             tmpBufs[m] = buf;
@@ -848,7 +1124,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
         }
 
         HRESULT hr = g_OrigCreateTexture2D(pDev, pDesc, modInit, ppTex);
-        for (uint32_t m = 0; m < 5; ++m) {
+        for (uint32_t m = 0; m < 6; ++m) {
             if (tmpBufs[m]) free(tmpBufs[m]);
         }
         LogMsg("[textmesh] Patched 1024x2048 BC4_UNORM font atlas: injected 'Ь' into cell 85 (mips=%u, hr=0x%08X)",
@@ -949,8 +1225,7 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
     }
 
     // Fast-path: only touch resources ending with ":txt" (case-insensitive)
-    if (g_LocPatches.empty() ||
-        c[n - 4] != ':' ||
+    if (c[n - 4] != ':' ||
         (c[n - 3] | 0x20) != 't' ||
         (c[n - 2] | 0x20) != 'x' ||
         (c[n - 1] | 0x20) != 't') {
@@ -969,12 +1244,26 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
         keyBuf[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 0x20) : ch;
     }
 
+    AcquireSRWLockShared(&g_PatchDataLock);
     auto it = g_LocPatches.find(std::string_view(keyBuf, keyLen));
-    if (it != g_LocPatches.end()) {
-        uint64_t newPtr = reinterpret_cast<uint64_t>(it->second);
-        if (rawPtr != newPtr) {
-            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
-                                  static_cast<LONG64>(newPtr));
+    PatchedText* pt = (it != g_LocPatches.end()) ? it->second : nullptr;
+    ReleaseSRWLockShared(&g_PatchDataLock);
+
+    if (pt) {
+        // Track original pointer once so live ON/OFF toggle can restore it cleanly
+        AcquireSRWLockExclusive(&g_TrackedLock);
+        auto trIt = g_TrackedEntries.find(entry);
+        if (trIt == g_TrackedEntries.end()) {
+            g_TrackedEntries.emplace(entry, TrackedLocEntry{ rawPtr, std::string(keyBuf, keyLen) });
+        }
+        ReleaseSRWLockExclusive(&g_TrackedLock);
+
+        if (IsLocActive()) {
+            uint64_t newPtr = reinterpret_cast<uint64_t>(pt);
+            if (rawPtr != newPtr) {
+                InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
+                                      static_cast<LONG64>(newPtr));
+            }
         }
     }
     return entry;
@@ -1130,17 +1419,26 @@ static void CallTextSetterWithPatch(
     TextFieldSetterFn origFn,
     void* a1, void* a2, void* a3, void* a4, uint64_t a5, AS3Value* val) {
 
-    if (val && (val->Flags & 0x1F) == 0x0C && val->VStr &&
+    if (IsRawActive() && val && (val->Flags & 0x1F) == 0x0C && val->VStr &&
         val->VStr->pData && val->VStr->Size > 0 && val->VStr->Size < 512) {
+        std::string matched;
+        bool found = false;
+        AcquireSRWLockShared(&g_PatchDataLock);
         auto it = g_RawPatches.find(std::string_view(val->VStr->pData, val->VStr->Size));
         if (it != g_RawPatches.end()) {
+            matched = it->second;
+            found = true;
+        }
+        ReleaseSRWLockShared(&g_PatchDataLock);
+
+        if (found) {
             ASStringNode fakeNode{};
-            fakeNode.pData     = it->second.c_str();
+            fakeNode.pData     = matched.c_str();
             fakeNode.pManager  = val->VStr->pManager;
             fakeNode.pLower    = nullptr;
             fakeNode.RefCount  = 0x40000000; // never freed by Scaleform
             fakeNode.HashFlags = 0;
-            fakeNode.Size      = static_cast<uint32_t>(it->second.size());
+            fakeNode.Size      = static_cast<uint32_t>(matched.size());
 
             AS3Value fakeVal = *val;
             fakeVal.VStr     = &fakeNode;
@@ -1221,6 +1519,338 @@ static void FindTextFieldSettersInRdata(HMODULE mod, uint8_t*& outTextSet, uint8
 }
 
 // ============================================================================
+// Draggable Top-Left Elite-themed Win32 Overlay (F8 toggle, live switches,
+// auto-RU client detection, hot-reload JSON, saved in ed_loc_config.ini)
+// ============================================================================
+static void ReloadAllPatches() {
+    AcquireSRWLockExclusive(&g_PatchDataLock);
+    g_RawPatches.clear();
+    LoadRawPatchJson();
+    LoadLocJsonFile(L"ed_loc_patch.json");
+    ReleaseSRWLockExclusive(&g_PatchDataLock);
+    ApplyLocActiveState();
+    RefreshOverlayUi();
+    LogMsg("[overlay] Hot-reloaded JSON patches (txt=%zu, raw=%zu)",
+           g_LocPatches.size(), g_RawPatches.size());
+}
+
+static constexpr int kOvW = 296;
+static constexpr int kOvH = 196;
+static constexpr RECT kRcTitle   = { 1, 1, kOvW - 1, 25 };
+static constexpr RECT kRcChkLoc  = { 10, 52, kOvW - 10, 74 };
+static constexpr RECT kRcChkRaw  = { 10, 76, kOvW - 10, 98 };
+static constexpr RECT kRcChkAuto = { 10, 100, kOvW - 10, 122 };
+static constexpr RECT kRcBtnRel  = { 10, 130, 144, 158 };
+
+static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
+    if (selected) {
+        RECT hi = { rc.left - 4, rc.top, rc.right + 4, rc.bottom };
+        HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+        FillRect(hdc, &hi, hiBg);
+        DeleteObject(hiBg);
+        RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+        HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+        FillRect(hdc, &bar, barBr);
+        DeleteObject(barBr);
+    }
+
+    RECT box = { rc.left + 2, rc.top + 3, rc.left + 17, rc.top + 18 };
+    HBRUSH boxBg = CreateSolidBrush(checked ? (dimmed ? RGB(90, 55, 20) : RGB(255, 113, 0)) : RGB(26, 30, 38));
+    FillRect(hdc, &box, boxBg);
+    DeleteObject(boxBg);
+
+    HBRUSH boxBr = CreateSolidBrush(dimmed ? RGB(110, 75, 40) : RGB(255, 113, 0));
+    FrameRect(hdc, &box, boxBr);
+    DeleteObject(boxBr);
+
+    if (checked) {
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(16, 20, 26));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        MoveToEx(hdc, box.left + 3, box.top + 7, nullptr);
+        LineTo(hdc, box.left + 6, box.top + 11);
+        LineTo(hdc, box.left + 12, box.top + 4);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+    }
+
+    SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, dimmed ? RGB(130, 136, 146) : (selected ? RGB(255, 200, 130) : RGB(236, 240, 245)));
+    RECT txtRc = { box.right + 8, rc.top + 2, rc.right, rc.bottom };
+    DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void ActivateOverlayItem(int idx) {
+    switch (idx) {
+        case 0:
+            InterlockedExchange(&g_CfgEnableLoc, g_CfgEnableLoc ? 0 : 1);
+            ApplyLocActiveState();
+            SaveOverlayConfig();
+            break;
+        case 1:
+            InterlockedExchange(&g_CfgEnableRaw, g_CfgEnableRaw ? 0 : 1);
+            SaveOverlayConfig();
+            break;
+        case 2:
+            InterlockedExchange(&g_CfgAutoRuOnly, g_CfgAutoRuOnly ? 0 : 1);
+            ApplyLocActiveState();
+            SaveOverlayConfig();
+            break;
+        case 3:
+            ReloadAllPatches();
+            break;
+    }
+}
+
+static void OpenOverlay(HWND hwnd) {
+    InterlockedExchange(&g_OverlayVisible, 1);
+    ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void CloseOverlay(HWND hwnd, bool restoreGameFocus) {
+    InterlockedExchange(&g_OverlayVisible, 0);
+    ShowWindow(hwnd, SW_HIDE);
+    if (restoreGameFocus && g_GameHwnd && IsWindow(g_GameHwnd)) {
+        SetForegroundWindow(g_GameHwnd);
+    }
+}
+
+static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static HFONT s_Font = nullptr;
+    static HFONT s_FontBold = nullptr;
+    static HFONT s_FontSmall = nullptr;
+    static int   s_Selected = 0;
+    static bool  s_HkWasDown = false;
+
+    switch (msg) {
+        case WM_CREATE: {
+            s_Font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            s_FontBold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            s_FontSmall = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            SetTimer(hwnd, 1, 50, nullptr);
+            return 0;
+        }
+        case WM_TIMER: {
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            const bool ourProcFocused = (fgPid == GetCurrentProcessId());
+
+            if (ourProcFocused && fg != hwnd) {
+                g_GameHwnd = fg;
+            }
+
+            if (ourProcFocused) {
+                bool hkDown = (GetAsyncKeyState(g_OverlayHotkeyVk) & 0x8000) != 0;
+                if (hkDown && !s_HkWasDown) {
+                    if (g_OverlayVisible) {
+                        CloseOverlay(hwnd, true);
+                    } else {
+                        OpenOverlay(hwnd);
+                    }
+                }
+                s_HkWasDown = hkDown;
+            } else {
+                s_HkWasDown = false;
+                if (IsWindowVisible(hwnd)) {
+                    CloseOverlay(hwnd, false);
+                }
+            }
+            return 0;
+        }
+        case WM_ACTIVATE: {
+            if (LOWORD(wp) == WA_INACTIVE && g_OverlayVisible) {
+                CloseOverlay(hwnd, false);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wp == VK_UP) {
+                s_Selected = (s_Selected + 3) % 4;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_DOWN) {
+                s_Selected = (s_Selected + 1) % 4;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_RETURN || wp == VK_SPACE) {
+                ActivateOverlayItem(s_Selected);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_ESCAPE) {
+                CloseOverlay(hwnd, true);
+            }
+            return 0;
+        }
+        case WM_NCHITTEST: {
+            POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&kRcTitle, pt)) return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_EXITSIZEMOVE: {
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr)) {
+                g_OverlayX = wr.left;
+                g_OverlayY = wr.top;
+                SaveOverlayConfig();
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            if (PtInRect(&kRcChkLoc, pt)) {
+                s_Selected = 0;
+                ActivateOverlayItem(0);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcChkRaw, pt)) {
+                s_Selected = 1;
+                ActivateOverlayItem(1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcChkAuto, pt)) {
+                s_Selected = 2;
+                ActivateOverlayItem(2);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcBtnRel, pt)) {
+                s_Selected = 3;
+                ActivateOverlayItem(3);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            // Background & orange border
+            HBRUSH bg = CreateSolidBrush(RGB(16, 20, 26));
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+
+            HBRUSH titleBg = CreateSolidBrush(RGB(42, 23, 8));
+            FillRect(hdc, &kRcTitle, titleBg);
+            DeleteObject(titleBg);
+
+            HBRUSH border = CreateSolidBrush(RGB(255, 113, 0));
+            FrameRect(hdc, &rc, border);
+            DeleteObject(border);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SelectObject(hdc, s_FontBold);
+            SetTextColor(hdc, RGB(255, 140, 30));
+            RECT tLeft = { 10, 3, 160, 23 };
+            DrawTextW(hdc, L"ED RU FIX", -1, &tLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, s_Font);
+            SetTextColor(hdc, RGB(170, 178, 190));
+            RECT tRight = { 140, 3, kOvW - 10, 23 };
+            wchar_t hkLabel[32] = L"[F6] скрыть";
+            if (g_OverlayHotkeyVk >= VK_F1 && g_OverlayHotkeyVk <= VK_F12) {
+                swprintf_s(hkLabel, L"[F%d] скрыть", (g_OverlayHotkeyVk - VK_F1) + 1);
+            } else {
+                swprintf_s(hkLabel, L"[VK %d] скрыть", g_OverlayHotkeyVk);
+            }
+            DrawTextW(hdc, hkLabel, -1, &tRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            // Client language status
+            const LONG isRu = g_ClientIsRussian;
+            const bool autoBlocked = (g_CfgAutoRuOnly && isRu == 0);
+            const wchar_t* statusStr =
+                (isRu == 1) ? L"Клиент: RU  (активно)" :
+                (isRu == 0) ? (autoBlocked ? L"Клиент: EN/Other  (RU-фикс авто-выкл)" : L"Клиент: EN/Other  (принудительно вкл)") :
+                              L"Клиент: определение...";
+            SetTextColor(hdc, autoBlocked ? RGB(230, 170, 70) : RGB(120, 210, 150));
+            RECT rcStat = { 10, 29, kOvW - 10, 47 };
+            DrawTextW(hdc, statusStr, -1, &rcStat, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Checkboxes
+            DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, s_Selected == 0, L"Патч локализации (:txt)");
+            DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, s_Selected == 1, L"3D-табло и сырые строки");
+            DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2, L"Только для RU-клиента (авто)");
+
+            // Reload button
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 3 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            FillRect(hdc, &kRcBtnRel, btnBg);
+            DeleteObject(btnBg);
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 3 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            FrameRect(hdc, &kRcBtnRel, btnBr);
+            DeleteObject(btnBr);
+            SetTextColor(hdc, s_Selected == 3 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            RECT btnTxt = kRcBtnRel;
+            DrawTextW(hdc, L"Обновить JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Counters
+            wchar_t cntBuf[64];
+            swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
+            SetTextColor(hdc, RGB(145, 155, 168));
+            RECT rcCnt = { 150, 130, kOvW - 10, 158 };
+            DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            // Keyboard hint footer
+            SelectObject(hdc, s_FontSmall);
+            SetTextColor(hdc, RGB(130, 140, 152));
+            RECT rcHint = { 10, 166, kOvW - 10, 188 };
+            DrawTextW(hdc, L"↑↓ выбор   ←→/Enter перекл.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DESTROY: {
+            KillTimer(hwnd, 1);
+            if (s_Font) DeleteObject(s_Font);
+            if (s_FontBold) DeleteObject(s_FontBold);
+            if (s_FontSmall) DeleteObject(s_FontSmall);
+            PostQuitMessage(0);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static DWORD WINAPI OverlayThreadProc(LPVOID) {
+    Sleep(2500); // Wait for EliteDangerous64.exe main window to initialize
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = OverlayWndProc;
+    wc.hInstance     = g_SelfModule;
+    wc.hCursor       = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.lpszClassName = L"EDRuFixOverlayClass";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        wc.lpszClassName,
+        L"ED RU FIX",
+        WS_POPUP,
+        g_OverlayX, g_OverlayY, kOvW, kOvH,
+        nullptr, nullptr, g_SelfModule, nullptr);
+    if (!hwnd) return 0;
+
+    g_OverlayHwnd = hwnd;
+    SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA);
+    // Visibility is managed by WM_TIMER (shows only when Elite Dangerous is the active window)
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    g_OverlayHwnd = nullptr;
+    return 0;
+}
+
+// ============================================================================
 // Initialization
 // ============================================================================
 static bool IsEliteDangerousProcess() {
@@ -1233,6 +1863,7 @@ static bool IsEliteDangerousProcess() {
 
 static void InstallHooks() {
     if (!IsEliteDangerousProcess()) return;
+    LoadOverlayConfig();
 
     HMODULE exeMod = GetModuleHandleW(nullptr);
     if (!exeMod) return;
@@ -1316,7 +1947,7 @@ static void InstallHooks() {
 
     // 4. Load ed_raw_patch.json (if present) and install Scaleform TextField setter hooks
     LoadRawPatchJson();
-    if (!g_RawPatches.empty()) {
+    {
         uint8_t* textSetAddr = nullptr;
         uint8_t* htmlSetAddr = nullptr;
         FindTextFieldSettersInRdata(exeMod, textSetAddr, htmlSetAddr);
@@ -1375,6 +2006,20 @@ static void InstallHooks() {
             LogMsg("[textmesh] Hooked d3d11.dll!D3D11CreateDevice IAT (orig=%p)", origD3D11);
         } else {
             LogMsg("[textmesh] Warning: D3D11CreateDevice IAT entry not found.");
+        }
+
+        // 5b. Hook TextMesh UTF-8 encoder (0x142881240) for hardcoded English 3D strings
+        {
+            static const int16_t kEncodePat[] = {
+                0x40, 0x53, 0x56, 0x41, 0x55, 0x48, 0x83, 0xec, 0x40, 0x45, 0x33, 0xed,
+                0x48, 0x8b, 0xd9, 0x4c, 0x89, 0x29, 0x48, 0x8b, 0xf2, 0x48, 0x8b, 0x0a
+            };
+            if (uint8_t* addr = FindPattern(ts, kEncodePat, sizeof(kEncodePat) / sizeof(kEncodePat[0]))) {
+                if (g_TextMeshEncodeDetour.Install(addr, reinterpret_cast<void*>(&Hook_TextMeshEncode), 15)) {
+                    g_OrigTextMeshEncode = reinterpret_cast<TextMeshEncodeFn>(g_TextMeshEncodeDetour.trampoline);
+                    LogMsg("[textmesh] TextMesh UTF-8 encoder hook installed at %p", addr);
+                }
+            }
         }
     }
 }
@@ -1447,13 +2092,19 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         g_SelfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         InstallHooks();
+        if (IsEliteDangerousProcess()) {
+            HANDLE h = CreateThread(nullptr, 0, OverlayThreadProc, nullptr, 0, nullptr);
+            if (h) CloseHandle(h);
+        }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (g_OverlayHwnd) PostMessageW(g_OverlayHwnd, WM_CLOSE, 0, 0);
         g_FontDetour.Restore();
         g_CreateFontDetour.Restore();
         g_AddFontDataDetour.Restore();
         g_LocDetour.Restore();
         g_TextSetDetour.Restore();
         g_HtmlTextSetDetour.Restore();
+        g_TextMeshEncodeDetour.Restore();
     }
     return TRUE;
 }
