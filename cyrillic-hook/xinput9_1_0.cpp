@@ -280,6 +280,7 @@ static volatile LONG g_RuPackLoaded = 0;
 // Custom EN-style Cyrillic font pack (ed_custom_fonts.gfx) & optional file availability
 static std::vector<uint8_t> g_CustomFontGfxBytes;
 static bool                 g_CustomFontsActive  = false;
+static bool                 g_FontFixActive      = true;
 static bool                 g_HasCustomFontsFile = false;
 static bool                 g_HasEnPackFile      = false;
 static bool                 g_HasRuPackFile      = false;
@@ -306,6 +307,7 @@ static volatile LONG g_CfgClampFov       = 1;  // curved-edge depth compensation
 static volatile LONG g_CfgUiLangEn       = 0;  // 0=RU, 1=EN (auto-matched to client unless explicit)
 static bool          g_CfgUiLangExplicit = false;
 static volatile LONG g_CfgCustomFonts    = 0;  // 0=off (Hypatia Sans Pro fallback), 1=use ed_custom_fonts.gfx (Telegrama+EuroCaps+Play/Jura) if present
+static volatile LONG g_CfgDisableFontFix = 0;  // 1=disable Cyrillic/square font replacement (keep stock game fonts, requires restart)
 static volatile LONG g_CfgOverlayLang    = 0;  // 0=Auto (client/OS lang), 1=RU, 2=EN
 static volatile LONG g_CfgDebugDump      = 0;  // 1=dump unique unpatched ASCII raw/3D strings to ed_raw_dump.log
 static float         g_UiCurveDeltaZ     = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
@@ -364,6 +366,7 @@ static void SaveOverlayConfig() {
         fprintf(f, "ui_fov_curve=%.3f\n", g_UiCurveDeltaZ);
         fprintf(f, "ui_lang_en=%ld\n", g_CfgUiLangEn);
         fprintf(f, "custom_fonts=%ld\n", g_CfgCustomFonts);
+        fprintf(f, "disable_font_fix=%ld\n", g_CfgDisableFontFix);
         fprintf(f, "overlay_lang=%ld\n", g_CfgOverlayLang);
         fprintf(f, "debug_dump=%ld\n", g_CfgDebugDump);
         fprintf(f, "overlay_x=%d\n", g_OverlayX);
@@ -391,6 +394,7 @@ static void LoadOverlayConfig() {
         else if (sscanf_s(line, "ui_fov_curve=%f", &fv) == 1 && fv >= 0.0f && fv <= 0.6f) g_UiCurveDeltaZ = fv;
         else if (sscanf_s(line, "ui_lang_en=%d", &v) == 1) { g_CfgUiLangEn = v ? 1 : 0; g_CfgUiLangExplicit = true; }
         else if (sscanf_s(line, "custom_fonts=%d", &v) == 1) g_CfgCustomFonts = v ? 1 : 0;
+        else if (sscanf_s(line, "disable_font_fix=%d", &v) == 1) g_CfgDisableFontFix = v ? 1 : 0;
         else if (sscanf_s(line, "overlay_lang=%d", &v) == 1 && v >= 0 && v <= 2) g_CfgOverlayLang = v;
         else if (sscanf_s(line, "overlay_lang=%15s", sv, static_cast<unsigned>(sizeof(sv))) == 1) {
             if (_stricmp(sv, "auto") == 0) g_CfgOverlayLang = 0;
@@ -735,7 +739,7 @@ static bool EnsureRuPackLoaded() {
 }
 
 static void LoadCustomFontGfx() {
-    if (!g_CfgCustomFonts) return;
+    if (!g_FontFixActive || !g_CfgCustomFonts) return;
     wchar_t path[MAX_PATH] = {};
     if (!GetSiblingPath(L"ed_custom_fonts.gfx", path)) return;
     FILE* f = nullptr;
@@ -964,7 +968,11 @@ static void __fastcall Hook_RegisterScaleformLanguageData(ScaleformLanguageData*
         InterlockedExchange(&g_CfgUiLangEn, isRu ? 0 : 1);
     }
 
-    if (g_CustomFontsActive) {
+    if (!g_FontFixActive) {
+        LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s) -> stock fonts (disable_font_fix=1)",
+               origLib, isRu ? "RU" : "non-RU");
+        g_OrigRegister(orig);
+    } else if (g_CustomFontsActive) {
         LogMsg("[font] RegisterScaleformLanguageData: orig lib=%s (client=%s) -> ed_custom_fonts.gfx (Euro Caps + Telegrama Render + Sintony/Play)",
                origLib, isRu ? "RU" : "non-RU");
         g_OrigRegister(&g_CustomFontLangData);
@@ -1770,7 +1778,7 @@ static void* __fastcall Hook_CreateFontHandle(
     const char* effectiveName = fontName;
     bool redirected = false;
 
-    if (fontName && fontName[0] && !IsIconOrSymbolFont(fontName)) {
+    if (g_FontFixActive && fontName && fontName[0] && !IsIconOrSymbolFont(fontName)) {
         if (g_CustomFontsActive) {
             // Preserve EN-style font hierarchy (Euro Caps / Telegrama Render / Sintony / Sintony Bold)
             if (_stricmp(fontName, "Arial") == 0 || _stricmp(fontName, "Times New Roman") == 0) {
@@ -1830,6 +1838,10 @@ static void* volatile        g_CustomTelegrama    = nullptr;
 
 static void* __fastcall Hook_AddFontDataResource(
     void* loadProc, void* outHandle, uint32_t* fontId, void* pFont) {
+
+    if (!g_FontFixActive) {
+        return g_OrigAddFontData(loadProc, outHandle, fontId, pFont);
+    }
 
     const char* name = nullptr;
     if (pFont) {
@@ -2222,8 +2234,8 @@ static void ReloadAllPatches() {
 }
 
 static constexpr int kOvW = 296;
-static constexpr int kOvH = 316;
-static constexpr int kOvItemCount = 9;
+static constexpr int kOvH = 340;
+static constexpr int kOvItemCount = 10;
 static constexpr RECT kRcTitle      = { 1, 1, kOvW - 1, 25 };
 static constexpr RECT kRcChkLoc     = { 10, 52, kOvW - 10, 74 };
 static constexpr RECT kRcChkRaw     = { 10, 76, kOvW - 10, 98 };
@@ -2234,9 +2246,10 @@ static constexpr RECT kRcFovDec     = { kOvW - 96, 148, kOvW - 68, 170 };
 static constexpr RECT kRcFovInc     = { kOvW - 38, 148, kOvW - 10, 170 };
 static constexpr RECT kRcLangRow    = { 10, 172, kOvW - 10, 194 };
 static constexpr RECT kRcChkFont    = { 10, 196, kOvW - 10, 218 };
-static constexpr RECT kRcOvLangRow  = { 10, 220, kOvW - 10, 242 };
-static constexpr RECT kRcOvLangDec  = { kOvW - 96, 220, kOvW - 68, 242 };
-static constexpr RECT kRcBtnRel     = { 10, 250, 144, 278 };
+static constexpr RECT kRcChkNoSq    = { 10, 220, kOvW - 10, 242 };
+static constexpr RECT kRcOvLangRow  = { 10, 244, kOvW - 10, 266 };
+static constexpr RECT kRcOvLangDec  = { kOvW - 96, 244, kOvW - 68, 266 };
+static constexpr RECT kRcBtnRel     = { 10, 274, 144, 302 };
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -2320,13 +2333,17 @@ static void ActivateOverlayItem(int idx, int dir = 0) {
             InterlockedExchange(&g_CfgCustomFonts, g_CfgCustomFonts ? 0 : 1);
             SaveOverlayConfig();
             break;
-        case 7: {
+        case 7:
+            InterlockedExchange(&g_CfgDisableFontFix, g_CfgDisableFontFix ? 0 : 1);
+            SaveOverlayConfig();
+            break;
+        case 8: {
             LONG next = (dir < 0) ? ((g_CfgOverlayLang + 2) % 3) : ((g_CfgOverlayLang + 1) % 3);
             InterlockedExchange(&g_CfgOverlayLang, next);
             SaveOverlayConfig();
             break;
         }
-        case 8:
+        case 9:
             ReloadAllPatches();
             break;
     }
@@ -2528,17 +2545,21 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 s_Selected = 6;
                 ActivateOverlayItem(6);
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcOvLangDec, pt)) {
+            } else if (PtInRect(&kRcChkNoSq, pt)) {
                 s_Selected = 7;
-                ActivateOverlayItem(7, -1);
+                ActivateOverlayItem(7);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcOvLangDec, pt)) {
+                s_Selected = 8;
+                ActivateOverlayItem(8, -1);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (PtInRect(&kRcOvLangRow, pt)) {
-                s_Selected = 7;
-                ActivateOverlayItem(7, +1);
+                s_Selected = 8;
+                ActivateOverlayItem(8, +1);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (PtInRect(&kRcBtnRel, pt)) {
-                s_Selected = 8;
-                ActivateOverlayItem(8);
+                s_Selected = 9;
+                ActivateOverlayItem(9);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2669,16 +2690,24 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
             // Custom EN-style font pack checkbox (item #6)
             const bool fontMissing = !g_HasCustomFontsFile;
-            const bool fontRestartPending = !fontMissing && ((g_CfgCustomFonts != 0) != g_CustomFontsActive);
+            const bool fontDisabled = (g_CfgDisableFontFix != 0);
+            const bool fontRestartPending = !fontMissing && !fontDisabled && ((g_CfgCustomFonts != 0) != g_CustomFontsActive);
             const wchar_t* fontLbl = fontMissing
                 ? (ruUi ? L"Шрифт EN-стиль (нет файла)" : L"EN-style font (no file)")
                 : (fontRestartPending
                     ? (ruUi ? L"Шрифт EN-стиль (рестарт*)" : L"EN-style font (restart*)")
                     : (ruUi ? L"Шрифт EN-стиль (рестарт)"  : L"EN-style font (restart)"));
-            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, fontMissing, s_Selected == 6, fontLbl);
+            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, fontMissing || fontDisabled, s_Selected == 6, fontLbl);
 
-            // Overlay Language switcher row (item #7)
-            if (s_Selected == 7) {
+            // Disable square/font fix checkbox (item #7)
+            const bool noSqRestartPending = ((g_CfgDisableFontFix == 0) != g_FontFixActive);
+            const wchar_t* noSqLbl = noSqRestartPending
+                ? (ruUi ? L"Откл. фикс квадратов (рестарт*)" : L"Disable square fix (restart*)")
+                : (ruUi ? L"Откл. фикс квадратов (рестарт)"  : L"Disable square fix (restart)");
+            DrawCheckboxRow(hdc, s_Font, kRcChkNoSq, g_CfgDisableFontFix != 0, false, s_Selected == 7, noSqLbl);
+
+            // Overlay Language switcher row (item #8)
+            if (s_Selected == 8) {
                 RECT hi = { kRcOvLangRow.left - 4, kRcOvLangRow.top, kRcOvLangRow.right + 4, kRcOvLangRow.bottom };
                 HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
                 FillRect(hdc, &hi, hiBg);
@@ -2689,7 +2718,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 DeleteObject(barBr);
             }
             SelectObject(hdc, s_Font);
-            SetTextColor(hdc, s_Selected == 7 ? RGB(255, 200, 130) : RGB(236, 240, 245));
+            SetTextColor(hdc, s_Selected == 8 ? RGB(255, 200, 130) : RGB(236, 240, 245));
             RECT rcOvLangLbl = { kRcOvLangRow.left + 4, kRcOvLangRow.top + 1, kRcFovDec.left - 4, kRcOvLangRow.bottom };
             DrawTextW(hdc, ruUi ? L"Язык оверлея:" : L"Overlay lang:", -1, &rcOvLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             const LONG ovLang = g_CfgOverlayLang;
@@ -2701,14 +2730,14 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             RECT rcOvLangVal = { kRcFovDec.left, kRcOvLangRow.top + 1, kRcFovInc.right, kRcOvLangRow.bottom };
             DrawTextW(hdc, ovLangVal, -1, &rcOvLangVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // Reload button (item #8)
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 8 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            // Reload button (item #9)
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 9 ? RGB(64, 38, 16) : RGB(34, 42, 54));
             FillRect(hdc, &kRcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 8 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 9 ? RGB(255, 160, 50) : RGB(255, 113, 0));
             FrameRect(hdc, &kRcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 8 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            SetTextColor(hdc, s_Selected == 9 ? RGB(255, 220, 160) : RGB(240, 244, 248));
             RECT btnTxt = kRcBtnRel;
             DrawTextW(hdc, ruUi ? L"Обновить JSON" : L"Reload JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -2716,13 +2745,13 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 250, kOvW - 10, 278 };
+            RECT rcCnt = { 150, 274, kOvW - 10, 302 };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 286, kOvW - 10, 308 };
+            RECT rcHint = { 10, 310, kOvW - 10, 332 };
             DrawTextW(hdc, ruUi ? L"↑↓ выбор   ←→/Enter настр.   Esc закрыть"
                                 : L"↑↓ select   ←→/Enter edit   Esc close",
                       -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -2899,6 +2928,7 @@ static void InstallHooks() {
 
     g_TrackedEntries.reserve(4096);
     LoadOverlayConfig();
+    g_FontFixActive = (g_CfgDisableFontFix == 0);
     LoadCustomFontGfx();
 
     if (!exeMod) return;

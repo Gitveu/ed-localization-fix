@@ -194,6 +194,7 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 - Keeps 100% original Latin/numeral glyphs from `fonts_roman.gfx` and appends 73 Cyrillic glyphs directly into SWF `DefineFont3` tags (`Telegrama Render`, `Euro Caps`, `Sintony Bold`, `Sintony`, plus `Hypatia Sans Pro` fallback).
 - Swapped via **in-place `memcpy`** into Cobra's native `fonts_cyrillic:gfx` buffer (161,487 B → ~126 KB, updating only `size@+0x8`) because `GFxMemoryFile::~GFxMemoryFile` (`0x14076097A`) calls `Cobra::Free(ptr@+0x0)`.
 - Disabled by default (`custom_fonts=0`); overlay indicates `(restart*)` when toggled and `(no file)` if `ed_custom_fonts.gfx` is absent.
+- Full Scaleform font bypass: `Disable square fix (restart)` (`disable_font_fix=0|1` in `ed_loc_config.ini`) skips font replacement in `RegisterScaleformLanguageData`, `CreateFontHandle`, `AddFontDataResource`, and `LoadCustomFontGfx`, keeping stock client fonts while preserving client language detection.
 
 ---
 

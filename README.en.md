@@ -44,6 +44,7 @@ Compatible with a local `d3d11.dll` (EDHM UI, etc.): `XINPUT9_1_0.dll` does not 
 - **Navigation:** `↑` / `↓` select item, `←` / `→` / `Enter` / `Space` toggle/adjust, `Esc` or clicking outside closes the window. Drag by the title bar to reposition.
 - **Custom hotkey:** close the game, open `ed_loc_config.ini` next to `XINPUT9_1_0.dll`, and set `hotkey_vk=` to the desired Windows virtual-key code (for example `117` = `F6`, `118` = `F7`, `45` = `Insert`, `36` = `Home`).
 - **Overlay language:** switch directly in the menu (`Auto / RU / EN`) or set `overlay_lang=0|1|2` (`auto|ru|en`) in `ed_loc_config.ini`.
+- **Disable font/square fix:** `Disable square fix (restart)` (`disable_font_fix=1` in `ed_loc_config.ini`) bypasses Scaleform font replacement after a game restart, leaving the client's stock fonts untouched.
 
 ## Diagnostics and game updates
 

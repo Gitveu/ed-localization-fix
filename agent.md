@@ -341,6 +341,7 @@ struct ScaleformLanguageData {
   - **`Hypatia Sans Pro` (`id=5`)**: безопасный fallback на базе `Sintony`.
 - **Важно про рантайм-подмену (`Hook_OverlayResourceDomainFind`):** деструктор `GFxMemoryFile` (`0x14076097A`) вызывает внутренний `Cobra::Free(ptr@+0x0)` после парсинга `fonts_cyrillic:gfx`. Поэтому указатель `ptr@+0x0` **нельзя** менять на буфер DLL — `ed_custom_fonts.gfx` (~126 КБ) копируется **`memcpy` in-place** поверх родного буфера Cobra (`161 487` Б) с обновлением только `size@+0x8`.
 - Переключатель в `F6`-оверлее: **`Шрифт EN-стиль (рестарт)`** (`custom_fonts=0` по умолчанию в `ed_loc_config.ini`; при расхождении с активным состоянием показывается `(рестарт*)`, при отсутствии файла — `(нет файла)`).
+- Полное отключение подмены Scaleform-шрифтов: **`Откл. фикс квадратов (рестарт)`** (`disable_font_fix=0|1` в `ed_loc_config.ini`) — пропускает подмену в `RegisterScaleformLanguageData`, `CreateFontHandle`, `AddFontDataResource` и `LoadCustomFontGfx`, сохраняя стоковые шрифты клиента и автодетект языка.
 
 ---
 
