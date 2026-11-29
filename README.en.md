@@ -4,6 +4,10 @@
 
 Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a proxy `XINPUT9_1_0.dll`. Original game files and `Win64` archives on disk are never modified.
 
+| Before (missing-glyph squares) | After |
+| :---: | :---: |
+| ![Chat before fix](docs/images/chat-before.jpg) | ![Chat after fix](docs/images/chat-after.jpg) |
+
 ## Features
 
 - **Fonts and Cyrillic rendering:** fixes missing-glyph squares across UI screens, the `Ь → Й` glyph bug in `Euro Caps`, and missing `Ь` / `Ъ` glyphs plus kerning on Odyssey 3D terminals (`TextMesh`).
@@ -13,6 +17,12 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
 - **High-FOV UI clipping fix:** compensates curved panel edge depth without altering world FOV.
 - **Engineer Bill Turner (Alioth) fix:** restores distance calculation and Galaxy Map links in Russian localization.
 - **Built-in overlay (`F6`):** live toggles for all options, auto-detect and switcher for overlay language (`Auto / RU / EN`).
+
+### Font comparison
+
+| Default (`Hypatia Sans Pro`) | EN-style (`ed_custom_fonts.gfx`) |
+| :---: | :---: |
+| ![Hypatia Sans Pro font](docs/images/font-hypatia.jpg) | ![EN-style custom font](docs/images/font-en-style.jpg) |
 
 ## Files
 
