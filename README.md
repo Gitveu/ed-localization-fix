@@ -4,9 +4,16 @@
 
 Рантайм-фикс русской локализации, шрифтов и UI для **Elite Dangerous** (`4.4.2.1`) через прокси-библиотеку `XINPUT9_1_0.dll`. Оригинальные файлы игры и архивы `Win64` на диске не изменяются.
 
-| До фикса (квадраты вместо кириллицы) | После фикса |
-| :---: | :---: |
-| ![Чат до фикса](docs/images/chat-before.jpg) | ![Чат после фикса](docs/images/chat-after.jpg) |
+<table>
+  <tr>
+    <th width="50%">До фикса (квадраты вместо кириллицы)</th>
+    <th width="50%">После фикса</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/chat-before.jpg" alt="Чат до фикса" width="400"></td>
+    <td width="50%" align="center"><img src="docs/images/chat-after.jpg" alt="Чат после фикса" width="400"></td>
+  </tr>
+</table>
 
 ## Возможности
 
@@ -20,9 +27,16 @@
 
 ### Сравнение шрифтов
 
-| Стандартный (`Hypatia Sans Pro`) | EN-стиль (`ed_custom_fonts.gfx`) |
-| :---: | :---: |
-| ![Шрифт Hypatia Sans Pro](docs/images/font-hypatia.jpg) | ![Шрифт EN-стиль](docs/images/font-en-style.jpg) |
+<table>
+  <tr>
+    <th width="50%">Стандартный (<code>Hypatia Sans Pro</code>)</th>
+    <th width="50%">EN-стиль (<code>ed_custom_fonts.gfx</code>)</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/font-hypatia.jpg" alt="Шрифт Hypatia Sans Pro" width="440"></td>
+    <td width="50%" align="center"><img src="docs/images/font-en-style.jpg" alt="Шрифт EN-стиль" width="440"></td>
+  </tr>
+</table>
 
 ## Состав файлов
 

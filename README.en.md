@@ -4,9 +4,16 @@
 
 Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a proxy `XINPUT9_1_0.dll`. Original game files and `Win64` archives on disk are never modified.
 
-| Before (missing-glyph squares) | After |
-| :---: | :---: |
-| ![Chat before fix](docs/images/chat-before.jpg) | ![Chat after fix](docs/images/chat-after.jpg) |
+<table>
+  <tr>
+    <th width="50%">Before (missing-glyph squares)</th>
+    <th width="50%">After</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/chat-before.jpg" alt="Chat before fix" width="400"></td>
+    <td width="50%" align="center"><img src="docs/images/chat-after.jpg" alt="Chat after fix" width="400"></td>
+  </tr>
+</table>
 
 ## Features
 
@@ -20,9 +27,16 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
 
 ### Font comparison
 
-| Default (`Hypatia Sans Pro`) | EN-style (`ed_custom_fonts.gfx`) |
-| :---: | :---: |
-| ![Hypatia Sans Pro font](docs/images/font-hypatia.jpg) | ![EN-style custom font](docs/images/font-en-style.jpg) |
+<table>
+  <tr>
+    <th width="50%">Default (<code>Hypatia Sans Pro</code>)</th>
+    <th width="50%">EN-style (<code>ed_custom_fonts.gfx</code>)</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/font-hypatia.jpg" alt="Hypatia Sans Pro font" width="440"></td>
+    <td width="50%" align="center"><img src="docs/images/font-en-style.jpg" alt="EN-style custom font" width="440"></td>
+  </tr>
+</table>
 
 ## Files
 
