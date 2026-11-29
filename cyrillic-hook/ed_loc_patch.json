@@ -27,5 +27,18 @@
   "mediumtransport01_info": "Компания Zorgon Peterson расширяет свое присутствие на рынке пассажирских лайнеров и представляет Lynx Highliner. Этот корабль среднего класса обладает впечатляющей вместимостью пассажиров, выдающейся дальностью прыжка и отличной максимальной скоростью при полете по прямой. Кроме того, Lynx Highliner отличается неожиданно высокой прочностью: его надежная система защиты обеспечивает эффективное противодействие внешним угрозам.\n\nLynx Highliner рассчитан на посадочные площадки среднего размера.",
   "mediumtransport01_nx_fueltank_info": "Топливный бак для Lynx Highliner (информация)",
   "paintjob_mediumtransport01_metallic_chrome_longname": "Lynx Highliner - хром",
-  "paintjob_mediumtransport01_metallic2_chrome_longname": "Lynx Highliner - хромированный"
+  "paintjob_mediumtransport01_metallic2_chrome_longname": "Lynx Highliner - хромированный",
+  "operations_objective_dockatresearchvessel": "Состыкуйтесь с исследовательским судном",
+  "shop_purchasepopup_bundle_info_shuttle": "Этот готовый корабль можно развернуть через меню снаряжения.",
+  "v01_suitfeedback_main_crime_crimedetectedresultinginbounty": "Зафиксировано преступление. За вашу голову назначена награда.",
+  "v01_suitfeedback_main_crime_crimedetectedresultinginfine": "Зафиксировано преступление. Выписан штраф.",
+  "v01_suitfeedback_main_environment_basicscancomplete": "Сканирование завершено. Профиль получен.",
+  "v01_suitfeedback_main_oxygenpower_jumpassistoffline": "Ускоритель комбинезона отключен.",
+  "v01_suitfeedback_main_oxygenpower_transferingpower_fromsuitusingpowerlink": "Идет передача энергии.",
+  "v01_suitfeedback_main_oxygenpower_transferingpower_tosuitusingpowerlink": "Идет откачка энергии.",
+  "v01_suitfeedback_main_oxygenpower_transferingpower_tosuitusingpowerlinkcomplete": "Откачка энергии завершена.",
+  "module_category_experimentalweaponstabiliser_title": "Стабилизаторы оружия",
+  "module_category_planetaryapproachsuites": "Сближение с планетой",
+  "module_category_miningtools_title": "Инструменты добычи",
+  "megashipdocka_name": "Флотоносец"
 }

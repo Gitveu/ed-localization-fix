@@ -788,7 +788,7 @@ static void PatchTextMeshTablesOnce() {
 
     // Verify CRT static initializers have populated both tables
     if (g_CharToCellTable['A'] != 0 || g_CharToCellTable['Z'] != 25 ||
-        cnt < 50 || cnt > 124) {
+        cnt < 50 || cnt > 122) {
         InterlockedExchange(&g_TextMeshTablesPatched, 0);
         return;
     }
@@ -796,12 +796,17 @@ static void PatchTextMeshTablesOnce() {
     if (g_CharToCellTable[0xCB] == 0xFF) {
         g_CharToCellTable[0xCB] = 85; // Row 10, Col 5 ('Ь')
     }
+    if (g_CharToCellTable[0xCC] == 0xFF) {
+        g_CharToCellTable[0xCC] = 86; // Row 10, Col 6 ('Ъ')
+    }
     g_Utf8ToByteTable[cnt]     = { 0xD0AC, 0xCB, 0 }; // 'Ь'
     g_Utf8ToByteTable[cnt + 1] = { 0xD18C, 0xCB, 0 }; // 'ь'
-    *countPtr = cnt + 2;
+    g_Utf8ToByteTable[cnt + 2] = { 0xD0AA, 0xCC, 0 }; // 'Ъ'
+    g_Utf8ToByteTable[cnt + 3] = { 0xD18A, 0xCC, 0 }; // 'ъ'
+    *countPtr = cnt + 4;
 
-    LogMsg("[textmesh] Patched UTF-8->byte (%u->%u) and char->cell (0xCB->85) for 'Ь'/'ь'",
-           cnt, cnt + 2);
+    LogMsg("[textmesh] Patched UTF-8->byte (%u->%u) and char->cell (0xCB->85 'Ь', 0xCC->86 'Ъ')",
+           cnt, cnt + 4);
 }
 
 static void PatchKerningResourceIfNeeded(ResourceEntry* entry) {
@@ -850,12 +855,13 @@ static void PatchKerningResourceIfNeeded(ResourceEntry* entry) {
         }
     }
 
-    // Append missing 'П' (leftPad=57) and 'Ь' (leftPad=70)
+    // Append missing 'П' (leftPad=57), 'Ь' (leftPad=70), and 'Ъ' (leftPad~56)
     g_PatchedKerning[origCount]     = { "\xD0\x9F", -0.17f, -0.17f }; // П
     g_PatchedKerning[origCount + 1] = { "\xD0\xAC", -0.24f, -0.24f }; // Ь
+    g_PatchedKerning[origCount + 2] = { "\xD0\xAA", -0.17f, -0.17f }; // Ъ
 
     res->entries    = g_PatchedKerning;
-    res->entryCount = origCount + 2;
+    res->entryCount = origCount + 3;
 
     LogMsg("[textmesh] Patched DefaultExtendedCharacterSet:kerning (%u->%u entries)",
            origCount, res->entryCount);
@@ -1054,23 +1060,26 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
         memcpy(modInit, pInit, pDesc->MipLevels * sizeof(D3D11_SUBRES_DATA_MIN));
 
         // Mip 0: exact raw BC4 block copy of 'Ь' part of cell 81 ('Ы', bx=12..26) -> cell 85 (bx=17..31)
+        // plus synthesized native 'Ъ' (cell 85 + top-left bar) -> cell 86
         std::vector<uint8_t> cellImg(128 * 128, 0);
+        std::vector<uint8_t> cellImgHard(128 * 128, 0);
         if (pInit[0].pSysMem) {
             const uint32_t pitch0 = pInit[0].SysMemPitch;
             const size_t sz0 = static_cast<size_t>(512) * pitch0;
             auto* buf0 = static_cast<uint8_t*>(malloc(sz0));
             if (buf0) {
                 memcpy(buf0, pInit[0].pSysMem, sz0);
-                const uint32_t src_bx0 = 1u * 32u;
-                const uint32_t dst_bx0 = 5u * 32u;
-                const uint32_t by0     = 10u * 32u;
+                const uint32_t src_bx0  = 1u * 32u;
+                const uint32_t dst_bx0  = 5u * 32u; // cell 85 ('Ь')
+                const uint32_t hard_bx0 = 6u * 32u; // cell 86 ('Ъ')
+                const uint32_t by0      = 10u * 32u;
                 for (uint32_t by = 0; by < 32; ++by) {
                     uint8_t* row = buf0 + static_cast<size_t>(by0 + by) * pitch0;
                     for (uint32_t bx = 12; bx < 27; ++bx) {
                         uint8_t* dstBlk = row + (dst_bx0 + bx + 5) * 8;
                         memcpy(dstBlk, row + (src_bx0 + bx) * 8, 8);
                     }
-                    // Decode full 128x128 cell 85 for clean mipmap generation
+                    // Decode full 128x128 cell 85 for clean mipmap generation & 'Ъ' synthesis
                     for (uint32_t bx = 0; bx < 32; ++bx) {
                         uint8_t px[16];
                         DecodeBc4Block(row + (dst_bx0 + bx) * 8, px);
@@ -1081,17 +1090,60 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
                         }
                     }
                 }
+
+                // Synthesize 'Ъ' in cellImgHard: copy 'Ь' and extend top bar 16 px left from stem
+                cellImgHard = cellImg;
+                uint32_t topY = 128, stemX = 128;
+                for (uint32_t y = 8; y < 90; ++y) {
+                    for (uint32_t x = 50; x < 100; ++x) {
+                        if (cellImg[y * 128 + x] >= 160) {
+                            if (y < topY) topY = y;
+                            if (x < stemX) stemX = x;
+                        }
+                    }
+                }
+                if (topY < 80 && stemX >= 20 && stemX < 100) {
+                    const uint32_t barH = 11;
+                    const uint32_t barW = 16;
+                    for (uint32_t dy = 0; dy < barH && (topY + dy) < 128; ++dy) {
+                        const uint32_t y = topY + dy;
+                        uint8_t sampleVal = cellImg[y * 128 + stemX + 3];
+                        if (sampleVal < 180) sampleVal = 235;
+                        for (uint32_t dx = 1; dx <= barW; ++dx) {
+                            uint8_t v = sampleVal;
+                            if (dy == 0 || dy == barH - 1 || dx == barW) v = static_cast<uint8_t>(v * 3 / 4);
+                            uint8_t& dstPx = cellImgHard[y * 128 + (stemX - dx)];
+                            if (v > dstPx) dstPx = v;
+                        }
+                    }
+                }
+
+                // Encode cell 86 ('Ъ') into mip 0
+                for (uint32_t by = 0; by < 32; ++by) {
+                    uint8_t* row = buf0 + static_cast<size_t>(by0 + by) * pitch0;
+                    for (uint32_t bx = 0; bx < 32; ++bx) {
+                        uint8_t blkPx[16];
+                        for (uint32_t py = 0; py < 4; ++py) {
+                            for (uint32_t pxi = 0; pxi < 4; ++pxi) {
+                                blkPx[py * 4 + pxi] = cellImgHard[(by * 4 + py) * 128 + (bx * 4 + pxi)];
+                            }
+                        }
+                        EncodeBc4Block(blkPx, row + (hard_bx0 + bx) * 8);
+                    }
+                }
+
                 tmpBufs[0] = buf0;
                 modInit[0].pSysMem = buf0;
             }
         }
 
-        // Mips 1..5 (64x64 down to 4x4 per cell): 2x2 box downsample + clean BC4 encode
+        // Mips 1..5 (64x64 down to 4x4 per cell): 2x2 box downsample + clean BC4 encode for both 'Ь' (85) and 'Ъ' (86)
         const uint32_t mipsToPatch = (pDesc->MipLevels < 6) ? pDesc->MipLevels : 6;
         uint32_t curDim = 128;
         for (uint32_t m = 1; m < mipsToPatch; ++m) {
             const uint32_t nextDim = curDim >> 1;
             std::vector<uint8_t> nextImg(nextDim * nextDim, 0);
+            std::vector<uint8_t> nextHard(nextDim * nextDim, 0);
             for (uint32_t y = 0; y < nextDim; ++y) {
                 for (uint32_t x = 0; x < nextDim; ++x) {
                     uint32_t s = cellImg[(y * 2) * curDim + (x * 2)] +
@@ -1099,9 +1151,16 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
                                  cellImg[(y * 2 + 1) * curDim + (x * 2)] +
                                  cellImg[(y * 2 + 1) * curDim + (x * 2 + 1)];
                     nextImg[y * nextDim + x] = static_cast<uint8_t>((s + 2) >> 2);
+
+                    uint32_t sh = cellImgHard[(y * 2) * curDim + (x * 2)] +
+                                  cellImgHard[(y * 2) * curDim + (x * 2 + 1)] +
+                                  cellImgHard[(y * 2 + 1) * curDim + (x * 2)] +
+                                  cellImgHard[(y * 2 + 1) * curDim + (x * 2 + 1)];
+                    nextHard[y * nextDim + x] = static_cast<uint8_t>((sh + 2) >> 2);
                 }
             }
             cellImg.swap(nextImg);
+            cellImgHard.swap(nextHard);
             curDim = nextDim;
 
             if (!pInit[m].pSysMem) continue;
@@ -1113,18 +1172,21 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
             memcpy(buf, pInit[m].pSysMem, sz);
 
             const uint32_t cb = curDim / 4u; // 16, 8, 4, 2, 1
-            const uint32_t dst_bx0 = 5u * cb;
-            const uint32_t by0     = 10u * cb;
+            const uint32_t dst_bx0  = 5u * cb;
+            const uint32_t hard_bx0 = 6u * cb;
+            const uint32_t by0      = 10u * cb;
             for (uint32_t by = 0; by < cb; ++by) {
                 uint8_t* row = buf + static_cast<size_t>(by0 + by) * pitch;
                 for (uint32_t bx = 0; bx < cb; ++bx) {
-                    uint8_t blkPx[16];
+                    uint8_t blkPx[16], blkHard[16];
                     for (uint32_t py = 0; py < 4; ++py) {
                         for (uint32_t pxi = 0; pxi < 4; ++pxi) {
-                            blkPx[py * 4 + pxi] = cellImg[(by * 4 + py) * curDim + (bx * 4 + pxi)];
+                            blkPx[py * 4 + pxi]   = cellImg[(by * 4 + py) * curDim + (bx * 4 + pxi)];
+                            blkHard[py * 4 + pxi] = cellImgHard[(by * 4 + py) * curDim + (bx * 4 + pxi)];
                         }
                     }
-                    EncodeBc4Block(blkPx, row + (dst_bx0 + bx) * 8);
+                    EncodeBc4Block(blkPx,   row + (dst_bx0 + bx) * 8);
+                    EncodeBc4Block(blkHard, row + (hard_bx0 + bx) * 8);
                 }
             }
             tmpBufs[m] = buf;
@@ -1135,7 +1197,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
         for (uint32_t m = 0; m < 6; ++m) {
             if (tmpBufs[m]) free(tmpBufs[m]);
         }
-        LogMsg("[textmesh] Patched 1024x2048 BC4_UNORM font atlas: injected 'Ь' into cell 85 (mips=%u, hr=0x%08X)",
+        LogMsg("[textmesh] Patched 1024x2048 BC4_UNORM font atlas: injected 'Ь' (85) and 'Ъ' (86) (mips=%u, hr=0x%08X)",
                mipsToPatch, static_cast<uint32_t>(hr));
         return hr;
     }
@@ -1580,7 +1642,8 @@ static void* __fastcall Hook_UiPanelInitSurface(uint8_t* subObj, const char* pan
             ContainsIgnoreCase(panelName, "MainMenu") ||
             ContainsIgnoreCase(texName, "MainMenu") ||
             ContainsIgnoreCase(panelName, "FrontEnd") ||
-            ContainsIgnoreCase(texName, "FrontEnd");
+            ContainsIgnoreCase(texName, "FrontEnd") ||
+            ContainsIgnoreCase(panelName, "MapUI");
 
         bool isNewName = false;
         std::string logKey = std::string(panelName ? panelName : "") + "|" + std::string(texName ? texName : "");
@@ -1703,13 +1766,16 @@ static void ReloadAllPatches() {
 }
 
 static constexpr int kOvW = 296;
-static constexpr int kOvH = 220;
+static constexpr int kOvH = 244;
 static constexpr RECT kRcTitle   = { 1, 1, kOvW - 1, 25 };
 static constexpr RECT kRcChkLoc  = { 10, 52, kOvW - 10, 74 };
 static constexpr RECT kRcChkRaw  = { 10, 76, kOvW - 10, 98 };
 static constexpr RECT kRcChkAuto = { 10, 100, kOvW - 10, 122 };
 static constexpr RECT kRcChkFov  = { 10, 124, kOvW - 10, 146 };
-static constexpr RECT kRcBtnRel  = { 10, 154, 144, 182 };
+static constexpr RECT kRcFovStep = { 10, 148, kOvW - 10, 170 };
+static constexpr RECT kRcFovDec  = { kOvW - 96, 148, kOvW - 68, 170 };
+static constexpr RECT kRcFovInc  = { kOvW - 38, 148, kOvW - 10, 170 };
+static constexpr RECT kRcBtnRel  = { 10, 178, 144, 206 };
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -1749,7 +1815,16 @@ static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, b
     DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
-static void ActivateOverlayItem(int idx) {
+static void AdjustUiFovCurve(float delta) {
+    float v = g_UiCurveDeltaZ + delta;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 0.35f) v = 0.35f;
+    v = static_cast<float>(static_cast<int>(v * 100.0f + 0.5f)) / 100.0f;
+    g_UiCurveDeltaZ = v;
+    SaveOverlayConfig();
+}
+
+static void ActivateOverlayItem(int idx, int dir = 0) {
     switch (idx) {
         case 0:
             InterlockedExchange(&g_CfgEnableLoc, g_CfgEnableLoc ? 0 : 1);
@@ -1770,6 +1845,11 @@ static void ActivateOverlayItem(int idx) {
             SaveOverlayConfig();
             break;
         case 4:
+            if (dir < 0) AdjustUiFovCurve(-0.01f);
+            else if (dir > 0) AdjustUiFovCurve(+0.01f);
+            else { g_UiCurveDeltaZ = 0.15f; SaveOverlayConfig(); }
+            break;
+        case 5:
             ReloadAllPatches();
             break;
     }
@@ -1849,13 +1929,19 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         case WM_KEYDOWN: {
             if (wp == VK_UP) {
-                s_Selected = (s_Selected + 4) % 5;
+                s_Selected = (s_Selected + 5) % 6;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_DOWN) {
-                s_Selected = (s_Selected + 1) % 5;
+                s_Selected = (s_Selected + 1) % 6;
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_RETURN || wp == VK_SPACE) {
-                ActivateOverlayItem(s_Selected);
+            } else if (wp == VK_LEFT) {
+                ActivateOverlayItem(s_Selected, -1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_RIGHT) {
+                ActivateOverlayItem(s_Selected, +1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_RETURN || wp == VK_SPACE) {
+                ActivateOverlayItem(s_Selected, 0);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_ESCAPE) {
                 CloseOverlay(hwnd, true);
@@ -1895,9 +1981,20 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 s_Selected = 3;
                 ActivateOverlayItem(3);
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcBtnRel, pt)) {
+            } else if (PtInRect(&kRcFovDec, pt)) {
                 s_Selected = 4;
-                ActivateOverlayItem(4);
+                ActivateOverlayItem(4, -1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcFovInc, pt)) {
+                s_Selected = 4;
+                ActivateOverlayItem(4, +1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcFovStep, pt)) {
+                s_Selected = 4;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcBtnRel, pt)) {
+                s_Selected = 5;
+                ActivateOverlayItem(5);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1955,14 +2052,37 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2, L"Только для RU-клиента (авто)");
             DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       s_Selected == 3, L"Фикс UI при высоком FOV");
 
-            // Reload button
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 4 ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            // Live UI FOV curve stepper row (item #4)
+            if (s_Selected == 4) {
+                RECT hi = { kRcFovStep.left - 4, kRcFovStep.top, kRcFovStep.right + 4, kRcFovStep.bottom };
+                HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+                FillRect(hdc, &hi, hiBg);
+                DeleteObject(hiBg);
+                RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+                HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+                FillRect(hdc, &bar, barBr);
+                DeleteObject(barBr);
+            }
+            SelectObject(hdc, s_Font);
+            const bool fovDim = (g_CfgClampFov == 0);
+            SetTextColor(hdc, fovDim ? RGB(120, 126, 136) : (s_Selected == 4 ? RGB(255, 200, 130) : RGB(210, 218, 226)));
+            RECT rcStepLbl = { kRcFovStep.left + 24, kRcFovStep.top + 1, kRcFovDec.left - 4, kRcFovStep.bottom };
+            DrawTextW(hdc, L"Отступ UI (FOV):", -1, &rcStepLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            wchar_t valBuf[32];
+            swprintf_s(valBuf, L"‹ %.2f ›", g_UiCurveDeltaZ);
+            SetTextColor(hdc, fovDim ? RGB(120, 126, 136) : RGB(255, 150, 50));
+            RECT rcStepVal = { kRcFovDec.left, kRcFovStep.top + 1, kRcFovInc.right, kRcFovStep.bottom };
+            DrawTextW(hdc, valBuf, -1, &rcStepVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Reload button (item #5)
+            HBRUSH btnBg = CreateSolidBrush(s_Selected == 5 ? RGB(64, 38, 16) : RGB(34, 42, 54));
             FillRect(hdc, &kRcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 4 ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            HBRUSH btnBr = CreateSolidBrush(s_Selected == 5 ? RGB(255, 160, 50) : RGB(255, 113, 0));
             FrameRect(hdc, &kRcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 4 ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            SetTextColor(hdc, s_Selected == 5 ? RGB(255, 220, 160) : RGB(240, 244, 248));
             RECT btnTxt = kRcBtnRel;
             DrawTextW(hdc, L"Обновить JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -1970,14 +2090,14 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 154, kOvW - 10, 182 };
+            RECT rcCnt = { 150, 178, kOvW - 10, 206 };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 190, kOvW - 10, 212 };
-            DrawTextW(hdc, L"↑↓ выбор   ←→/Enter перекл.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT rcHint = { 10, 214, kOvW - 10, 236 };
+            DrawTextW(hdc, L"↑↓ выбор   ←→/Enter настр.   Esc закрыть", -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             EndPaint(hwnd, &ps);
             return 0;
