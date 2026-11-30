@@ -31,10 +31,10 @@ for /f "delims=" %%i in ('git rev-parse --short HEAD 2^>nul') do set "GIT_HASH=%
 rc /nologo /fo version.res version.rc
 if errorlevel 1 exit /b %errorlevel%
 
-cl /nologo /std:c++20 /utf-8 /O2 /MT /LD /EHsc /W4 /DED_FIX_GIT_HASH=\"%GIT_HASH%\" xinput9_1_0.cpp version.res user32.lib gdi32.lib /link /DEF:xinput9_1_0.def /OUT:XINPUT9_1_0.dll
+cl /nologo /std:c++20 /utf-8 /O2 /MT /LD /EHsc /W4 /DED_FIX_GIT_HASH=\"%GIT_HASH%\" dinput8.cpp version.res user32.lib gdi32.lib /link /DEF:dinput8.def /OUT:DINPUT8.dll
 if errorlevel 1 exit /b %errorlevel%
 
-del /Q xinput9_1_0.obj xinput9_1_0.lib xinput9_1_0.exp version.res 2>nul
+del /Q dinput8.obj dinput8.lib dinput8.exp version.res 2>nul
 
 :: 4. Auto-deploy to Elite Dangerous directory (ED_GAME_DIR -> Steam registry -> fallback)
 set "GAME_DIR=%ED_GAME_DIR%"
@@ -52,10 +52,10 @@ if not defined GAME_DIR (
 )
 
 if exist "%GAME_DIR%" (
-    copy /Y XINPUT9_1_0.dll "%GAME_DIR%\XINPUT9_1_0.dll" >nul
+    copy /Y DINPUT8.dll "%GAME_DIR%\DINPUT8.dll" >nul
     if errorlevel 1 (
-        echo WARNING: Failed to copy XINPUT9_1_0.dll - close EliteDangerous64.exe first!
+        echo WARNING: Failed to copy DINPUT8.dll - close EliteDangerous64.exe first!
     ) else (
-        echo Copied XINPUT9_1_0.dll to "%GAME_DIR%"
+        echo Copied DINPUT8.dll to "%GAME_DIR%"
     )
 )

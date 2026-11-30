@@ -2,7 +2,7 @@
 
 # ED RU FIX
 
-Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a proxy `XINPUT9_1_0.dll`. Original game files and `Win64` archives on disk are never modified.
+Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a proxy `DINPUT8.dll`. Original game files and `Win64` archives on disk are never modified.
 
 <table>
   <tr>
@@ -56,14 +56,14 @@ Place the files inside `Products\elite-dangerous-odyssey-64\` next to `EliteDang
 
 | File | Status | Purpose |
 | :--- | :--- | :--- |
-| `XINPUT9_1_0.dll` | Required | Proxy DLL containing all hooks and the overlay |
+| `DINPUT8.dll` | Required | Proxy DLL containing all hooks and the overlay |
 | `ed_loc_patch.json` | Required | Targeted localization key overrides (`:txt`) |
 | `ed_raw_patch.json` | Required | Overrides for hardcoded 3D signs and server strings |
 | `ed_custom_fonts.gfx` | Optional | EN-style font pack with full Cyrillic glyphs |
 | `ed_loc_en.bin` | Optional | English UI pack for live `RU → EN` switching on an RU client |
 | `ed_loc_ru.bin` | Optional | Russian UI pack for live `EN → RU` switching on an EN client |
 
-Compatible with a local `d3d11.dll` (EDHM UI, etc.): `XINPUT9_1_0.dll` does not statically link `d3d11.dll` and hooks `D3D11CreateDevice` via the game's IAT.
+Compatible with local `d3d11.dll` (EDHM UI, etc.) and `xinput9_1_0.dll` (EDBF / Elite Dangerous Blackhole Fix, etc.): `DINPUT8.dll` avoids filename collisions and chains `D3D11CreateDevice` via the game's IAT on top of already-loaded wrappers.
 
 ## Installation and removal
 
@@ -71,14 +71,15 @@ Compatible with a local `d3d11.dll` (EDHM UI, etc.): `XINPUT9_1_0.dll` does not 
    ```text
    <Steam>\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64\
    ```
+   > When upgrading from `v1.0.0`, delete the old `XINPUT9_1_0.dll` from ED RU FIX (or replace it with EDBF's `xinput9_1_0.dll`).
 2. Run the game in **Borderless** or **Windowed** mode so the `F6` overlay can appear on top.
-3. To uninstall completely, remove `XINPUT9_1_0.dll`, `ed_loc_*.json`, `ed_loc_*.bin`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_config.ini`, and `ed_cyrillic_font*.log`.
+3. To uninstall completely, remove `DINPUT8.dll`, `ed_loc_*.json`, `ed_loc_*.bin`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_config.ini`, and `ed_cyrillic_font*.log`.
 
 ## Overlay and configuration (`ed_loc_config.ini`)
 
 - **Toggle:** `F6` (exclusively captures keyboard focus while open so keys do not leak into the game).
 - **Navigation:** `↑` / `↓` select item, `←` / `→` / `Enter` / `Space` toggle/adjust, `Esc` or clicking outside closes the window. Drag by the title bar to reposition.
-- **Custom hotkey:** close the game, open `ed_loc_config.ini` next to `XINPUT9_1_0.dll`, and set `hotkey_vk=` to the desired Windows virtual-key code (for example `117` = `F6`, `118` = `F7`, `45` = `Insert`, `36` = `Home`).
+- **Custom hotkey:** close the game, open `ed_loc_config.ini` next to `DINPUT8.dll`, and set `hotkey_vk=` to the desired Windows virtual-key code (for example `117` = `F6`, `118` = `F7`, `45` = `Insert`, `36` = `Home`).
 - **Overlay language:** switch directly in the menu (`Auto / RU / EN`) or set `overlay_lang=0|1|2` (`auto|ru|en`) in `ed_loc_config.ini`.
 - **Disable font/square fix:** `Disable square fix (restart)` (`disable_font_fix=1` in `ed_loc_config.ini`) bypasses Scaleform font replacement after a game restart, leaving the client's stock fonts untouched.
 

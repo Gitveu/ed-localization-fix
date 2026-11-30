@@ -95,7 +95,7 @@ Both font libraries reside inside **`\global\global.ovl`** (`Win64\09\95b6ccd261
 ## 6. Repository layout
 
 - `extracted/` — extracted localization dictionaries (`english_uk.json`, `russian_ru.json`).
-- `cyrillic-hook/` — C++20 proxy DLL (`XINPUT9_1_0.dll`), `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`.
+- `cyrillic-hook/` — C++20 proxy DLL (`DINPUT8.dll`, `dinput8.cpp`, `dinput8.def`), `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`.
 - Local-only (gitignored): `ovl/`, `fonts/`, `tools/`, `dist/`.
 
 ---
@@ -124,9 +124,9 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 
 ---
 
-## 8. Standalone C++20 proxy DLL (`XINPUT9_1_0.dll`)
+## 8. Standalone C++20 proxy DLL (`DINPUT8.dll`)
 
-- Built with MSVC x64 (`/std:c++20 /O2 /MT /LD /EHsc /W4`), static CRT, forwards `@2..@5` lazily to `System32\XINPUT9_1_0.dll`.
+- Built with MSVC x64 (`/std:c++20 /O2 /MT /LD /EHsc /W4`), static CRT, forwards `@1..@6` lazily to `System32\dinput8.dll` (switched from `XINPUT9_1_0.dll` in `v1.1.0` to avoid colliding with EDBF / EDUP).
 - All 13 hooks/tables are discovered via AOB patterns or PE IAT/rdata scans (no hardcoded RVAs):
   1. `RegisterScaleformLanguageData` (`0x14453E910`, one-shot with prologue restore)
   2. `GFx::FontManager::CreateFontHandle` (`0x1402ABCF0`)

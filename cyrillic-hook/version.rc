@@ -15,10 +15,10 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "Gitveu"
-            VALUE "FileDescription",  "Elite Dangerous Localization & Font Fix (XINPUT9_1_0 proxy)"
+            VALUE "FileDescription",  "Elite Dangerous Localization & Font Fix (DINPUT8 proxy)"
             VALUE "FileVersion",      ED_FIX_VER_STR
-            VALUE "InternalName",     "XINPUT9_1_0.dll"
-            VALUE "OriginalFilename", "XINPUT9_1_0.dll"
+            VALUE "InternalName",     "DINPUT8.dll"
+            VALUE "OriginalFilename", "DINPUT8.dll"
             VALUE "ProductName",      "ED RU FIX"
             VALUE "ProductVersion",   ED_FIX_VER_STR " (ED " ED_FIX_GAME_VER ")"
         END

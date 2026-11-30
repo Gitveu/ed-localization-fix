@@ -105,7 +105,7 @@
 - `extracted/` — извлечённые словари локализации (`ключ → UTF-8 текст`):
   - `extracted/english_uk.json` (179 164 строки)
   - `extracted/russian_ru.json` (178 945 строк)
-- `cyrillic-hook/` — исходники и ассеты прокси-DLL `XINPUT9_1_0.dll` (`xinput9_1_0.cpp`, `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
+- `cyrillic-hook/` — исходники и ассеты прокси-DLL `DINPUT8.dll` (`dinput8.cpp`, `dinput8.def`, `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
 - Локальные (не коммитятся, в `.gitignore`):
   - `ovl/` — расшифрованные `FRES` OVL-архивы (`global.ovl`, `english_uk.ovl`, `russian_ru.ovl`, и др.)
   - `fonts/` — извлечённые `fonts_roman.*` / `fonts_cyrillic.*` (`.gfx`, `.swf`)
@@ -178,17 +178,17 @@ struct ScaleformLanguageData {
 
 ---
 
-## 8. Автономный C++ прокси-хук (`XINPUT9_1_0.dll`)
+## 8. Автономный C++ прокси-хук (`DINPUT8.dll`)
 
 Каталог: `cyrillic-hook/`
 
-- `xinput9_1_0.cpp` — исходный код прокси-DLL (**C++20**, только Win32 API, статический рантайм `/MT`, единственный статический импорт — `KERNEL32.dll`).
-- `xinput9_1_0.def` — экспорты с точными ординалами `System32\XINPUT9_1_0.dll` (`@2..@5`).
+- `dinput8.cpp` — исходный код прокси-DLL (**C++20**, только Win32 API, статический рантайм `/MT`).
+- `dinput8.def` — экспорты с точными ординалами `System32\dinput8.dll` (`@1..@6`: `DirectInput8Create`, `DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, `DllUnregisterServer`, `GetdfDIJoystick`).
 - `build.bat` — сборка через MSVC x64 (`/std:c++20 /O2 /MT /LD /EHsc /W4`).
 - `pack_loc_bin.py` — утилита упаковки большого JSON-словаря локализации в быстрый бинарный формат `ed_loc_base.bin` (`EDLP` v1).
 - `ed_loc_patch.json` — активные точечные исправления ключей `FGDK:Text:txt`.
 - `ed_raw_patch.json` — точечные замены сырых/серверных строк в Scaleform `TextField`.
-- `XINPUT9_1_0.dll` — скомпилированная x64 DLL.
+- `DINPUT8.dll` — скомпилированная x64 DLL (выбрана вместо `XINPUT9_1_0.dll` начиная с `v1.1.0` для совместимости с `EDBF` / `EDUP`).
 
 ### Состав перехватов (все 5 хуков работают по AOB/IAT без жёстких RVA)
 1. **`RegisterScaleformLanguageData`** (`0x14453E910`, однократный с авто-восстановлением пролога) — подменяет `ScaleformLanguageData` на русскую конфигурацию (`fonts_cyrillic` + 8 маппингов на `Hypatia Sans Pro`, включая `Sintony Bold`).

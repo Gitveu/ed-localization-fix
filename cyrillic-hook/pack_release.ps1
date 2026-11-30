@@ -15,7 +15,7 @@ if (-not $Deploy -and -not $Zip) {
 }
 
 $requiredFiles = @(
-    "XINPUT9_1_0.dll",
+    "DINPUT8.dll",
     "ed_loc_patch.json",
     "ed_raw_patch.json"
 )

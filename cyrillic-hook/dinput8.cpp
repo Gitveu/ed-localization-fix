@@ -2899,7 +2899,7 @@ static void GetExeFileVersionString(HMODULE exeMod, char outBuf[64]) {
 static void LogColocatedProxyDlls() {
     static const wchar_t* const kKnownProxies[] = {
         L"d3d11.dll", L"dxgi.dll", L"d3d10.dll", L"d3d9.dll",
-        L"version.dll", L"winmm.dll", L"opengl32.dll", L"dinput8.dll",
+        L"xinput9_1_0.dll", L"version.dll", L"winmm.dll", L"opengl32.dll",
         L"ReShade64.dll"
     };
     std::string found;
@@ -3170,64 +3170,82 @@ static void InstallHooks() {
 }
 
 // ============================================================================
-// Lazy passthrough to real C:\Windows\System32\XINPUT9_1_0.dll
+// Lazy passthrough to real C:\Windows\System32\dinput8.dll
 // ============================================================================
-using FnXInputGetState = DWORD(WINAPI*)(DWORD, void*);
-using FnXInputSetState = DWORD(WINAPI*)(DWORD, void*);
-using FnXInputGetCapabilities = DWORD(WINAPI*)(DWORD, DWORD, void*);
-using FnXInputGetDSoundAudioDeviceGuids = DWORD(WINAPI*)(DWORD, void*, void*);
+using FnDirectInput8Create  = HRESULT(WINAPI*)(HINSTANCE, DWORD, const void*, void**, void*);
+using FnDllCanUnloadNow     = HRESULT(WINAPI*)();
+using FnDllGetClassObject   = HRESULT(WINAPI*)(const void*, const void*, void**);
+using FnDllRegisterServer   = HRESULT(WINAPI*)();
+using FnDllUnregisterServer = HRESULT(WINAPI*)();
+using FnGetdfDIJoystick     = const void*(WINAPI*)();
 
 static INIT_ONCE g_RealInitOnce = INIT_ONCE_STATIC_INIT;
-static HMODULE   g_RealXInput   = nullptr;
-static FnXInputGetState                  pXInputGetState = nullptr;
-static FnXInputSetState                  pXInputSetState = nullptr;
-static FnXInputGetCapabilities           pXInputGetCapabilities = nullptr;
-static FnXInputGetDSoundAudioDeviceGuids pXInputGetDSoundAudioDeviceGuids = nullptr;
+static HMODULE   g_RealDInput8  = nullptr;
+static FnDirectInput8Create  pDirectInput8Create  = nullptr;
+static FnDllCanUnloadNow     pDllCanUnloadNow     = nullptr;
+static FnDllGetClassObject   pDllGetClassObject   = nullptr;
+static FnDllRegisterServer   pDllRegisterServer   = nullptr;
+static FnDllUnregisterServer pDllUnregisterServer = nullptr;
+static FnGetdfDIJoystick     pGetdfDIJoystick     = nullptr;
 
-static BOOL CALLBACK LoadRealXInput(PINIT_ONCE, PVOID, PVOID*) {
+static BOOL CALLBACK LoadRealDInput8(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t sysDir[MAX_PATH] = {};
     UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
     if (len > 0 && len < MAX_PATH - 20) {
-        wcscat_s(sysDir, L"\\XINPUT9_1_0.dll");
-        g_RealXInput = LoadLibraryW(sysDir);
-        if (g_RealXInput) {
-            pXInputGetState = reinterpret_cast<FnXInputGetState>(
-                GetProcAddress(g_RealXInput, "XInputGetState"));
-            pXInputSetState = reinterpret_cast<FnXInputSetState>(
-                GetProcAddress(g_RealXInput, "XInputSetState"));
-            pXInputGetCapabilities = reinterpret_cast<FnXInputGetCapabilities>(
-                GetProcAddress(g_RealXInput, "XInputGetCapabilities"));
-            pXInputGetDSoundAudioDeviceGuids = reinterpret_cast<FnXInputGetDSoundAudioDeviceGuids>(
-                GetProcAddress(g_RealXInput, "XInputGetDSoundAudioDeviceGuids"));
+        wcscat_s(sysDir, L"\\dinput8.dll");
+        g_RealDInput8 = LoadLibraryW(sysDir);
+        if (g_RealDInput8) {
+            pDirectInput8Create = reinterpret_cast<FnDirectInput8Create>(
+                GetProcAddress(g_RealDInput8, "DirectInput8Create"));
+            pDllCanUnloadNow = reinterpret_cast<FnDllCanUnloadNow>(
+                GetProcAddress(g_RealDInput8, "DllCanUnloadNow"));
+            pDllGetClassObject = reinterpret_cast<FnDllGetClassObject>(
+                GetProcAddress(g_RealDInput8, "DllGetClassObject"));
+            pDllRegisterServer = reinterpret_cast<FnDllRegisterServer>(
+                GetProcAddress(g_RealDInput8, "DllRegisterServer"));
+            pDllUnregisterServer = reinterpret_cast<FnDllUnregisterServer>(
+                GetProcAddress(g_RealDInput8, "DllUnregisterServer"));
+            pGetdfDIJoystick = reinterpret_cast<FnGetdfDIJoystick>(
+                GetProcAddress(g_RealDInput8, "GetdfDIJoystick"));
         }
     }
     return TRUE;
 }
 
-static void EnsureRealXInput() {
-    InitOnceExecuteOnce(&g_RealInitOnce, LoadRealXInput, nullptr, nullptr);
+static void EnsureRealDInput8() {
+    InitOnceExecuteOnce(&g_RealInitOnce, LoadRealDInput8, nullptr, nullptr);
 }
 
 extern "C" {
 
-DWORD WINAPI Proxy_XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities) {
-    EnsureRealXInput();
-    return pXInputGetCapabilities ? pXInputGetCapabilities(dwUserIndex, dwFlags, pCapabilities) : ERROR_DEVICE_NOT_CONNECTED;
+HRESULT WINAPI Proxy_DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, const void* riidltf, void** ppvOut, void* punkOuter) {
+    EnsureRealDInput8();
+    return pDirectInput8Create ? pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
 }
 
-DWORD WINAPI Proxy_XInputGetDSoundAudioDeviceGuids(DWORD dwUserIndex, void* pDSoundRenderGuid, void* pDSoundCaptureGuid) {
-    EnsureRealXInput();
-    return pXInputGetDSoundAudioDeviceGuids ? pXInputGetDSoundAudioDeviceGuids(dwUserIndex, pDSoundRenderGuid, pDSoundCaptureGuid) : ERROR_DEVICE_NOT_CONNECTED;
+HRESULT WINAPI Proxy_DllCanUnloadNow() {
+    EnsureRealDInput8();
+    return pDllCanUnloadNow ? pDllCanUnloadNow() : S_FALSE;
 }
 
-DWORD WINAPI Proxy_XInputGetState(DWORD dwUserIndex, void* pState) {
-    EnsureRealXInput();
-    return pXInputGetState ? pXInputGetState(dwUserIndex, pState) : ERROR_DEVICE_NOT_CONNECTED;
+HRESULT WINAPI Proxy_DllGetClassObject(const void* rclsid, const void* riid, void** ppv) {
+    EnsureRealDInput8();
+    return pDllGetClassObject ? pDllGetClassObject(rclsid, riid, ppv) : E_FAIL;
 }
 
-DWORD WINAPI Proxy_XInputSetState(DWORD dwUserIndex, void* pVibration) {
-    EnsureRealXInput();
-    return pXInputSetState ? pXInputSetState(dwUserIndex, pVibration) : ERROR_DEVICE_NOT_CONNECTED;
+HRESULT WINAPI Proxy_DllRegisterServer() {
+    EnsureRealDInput8();
+    return pDllRegisterServer ? pDllRegisterServer() : E_FAIL;
+}
+
+HRESULT WINAPI Proxy_DllUnregisterServer() {
+    EnsureRealDInput8();
+    return pDllUnregisterServer ? pDllUnregisterServer() : E_FAIL;
+}
+
+const void* WINAPI Proxy_GetdfDIJoystick() {
+    EnsureRealDInput8();
+    return pGetdfDIJoystick ? pGetdfDIJoystick() : nullptr;
 }
 
 } // extern "C"
