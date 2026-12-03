@@ -78,5 +78,22 @@
   "int_mkiilargebuggybay_size4_class3_name": "Крупный гараж ТРП Mk II",
   "int_mkiilargebuggybay_size4_class3_longname": "Крупный гараж ТРП Mk II",
   "int_mkiilargebuggybay_size6_class3_name": "Крупный гараж ТРП Mk II",
-  "int_mkiilargebuggybay_size6_class3_longname": "Крупный гараж ТРП Mk II"
+  "int_mkiilargebuggybay_size6_class3_longname": "Крупный гараж ТРП Mk II",
+  "rolepanel3_mining_rig_warning": "Буровые установки будут уничтожены",
+  "roleswitch_button_canceldockingrequest": "Отм. стык.",
+  "roleswitch_fighter_cancel_dock": "Отм. стык.",
+  "roleswitch_tabname_rig": "Буровая",
+  "roleswitch_button_recall": "Вызвать",
+  "roleswitch_button_recall_disabled": "Невозможно вызвать",
+  "roleswitch_button_cancelrecall": "Отменить вызов",
+  "roleswitch_button_cancelrecall_disabled": "Невозможно отменить вызов",
+  "roleswitch_cancel_recall_ship": "Отменить вызов $#value:number:separated=1;",
+  "rolepanel3_mothership_recallavailable": "Готов к вызову",
+  "rolepanel3_mothership_recallunavailable": "Вызов недоступен",
+  "squadronnotification_bank_directtransfer": "Переведено $#thing; для $#destination;",
+  "squadronnotification_bank_transfer": "Переведено $#thing; из $#source; в $#destination;",
+  "squadronnotification_bank_deposit": "Внесено $#thing; в $#destination;",
+  "squadronnotification_bank_withdrawal": "Снято $#thing; из $#source;",
+  "squadronnotification_bank_withdrawal_personal": "Снято $#thing;",
+  "operations_notdocked_warning": "Чтобы войти в операцию, пристыкуйтесь"
 }

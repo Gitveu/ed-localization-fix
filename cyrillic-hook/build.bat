@@ -11,12 +11,7 @@ if not defined VSCMD_VER (
         )
     )
     if not defined VCVARS (
-        if exist "D:\Progs\Visual Studio\VC\Auxiliary\Build\vcvars64.bat" (
-            set "VCVARS=D:\Progs\Visual Studio\VC\Auxiliary\Build\vcvars64.bat"
-        )
-    )
-    if not defined VCVARS (
-        echo ERROR: Could not locate vcvars64.bat via vswhere or fallback path.
+        echo ERROR: Could not locate vcvars64.bat via vswhere. Run from x64 Native Tools Command Prompt.
         exit /b 1
     )
     call "!VCVARS!"
@@ -48,10 +43,12 @@ if not defined GAME_DIR (
     )
 )
 if not defined GAME_DIR (
-    set "GAME_DIR=D:\Progs\Steam\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64"
+    if exist "%ProgramFiles(x86)%\Steam\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64\EliteDangerous64.exe" (
+        set "GAME_DIR=%ProgramFiles(x86)%\Steam\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64"
+    )
 )
 
-if exist "%GAME_DIR%" (
+if defined GAME_DIR if exist "%GAME_DIR%" (
     copy /Y DINPUT8.dll "%GAME_DIR%\DINPUT8.dll" >nul
     if errorlevel 1 (
         echo WARNING: Failed to copy DINPUT8.dll - close EliteDangerous64.exe first!

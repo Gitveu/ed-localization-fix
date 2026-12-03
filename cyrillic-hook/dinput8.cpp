@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,9 @@
 #include <unordered_set>
 #include <vector>
 #include "version.h"
+#include "ed_plugin_api.h"
+#include "ed_loc_core.h"
+#include "ed_plugin_loader.h"
 
 // ============================================================================
 // ScaleformLanguageData layout (EliteDangerous64.exe 4.4.2.1)
@@ -188,94 +192,23 @@ static void LogMsg(const char* fmt, ...) {
 }
 
 // ============================================================================
-// Arena allocator + C++20 zero-allocation transparent lookup maps
-// Supports both tiny JSON patches and full 178k+ string binary packs
+// Arena allocator + C++20 zero-allocation transparent lookup maps (ed_loc_core.h)
 // ============================================================================
-struct PatchedText {
-    uint32_t len;
-    char     utf8[1]; // flexible tail
-};
+using edloc::PatchedText;
+using edloc::TransparentStrHash;
+using edloc::TransparentStrEq;
+using edloc::LocArena;
 
-struct TransparentStrHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
-    }
-    size_t operator()(const std::string& s) const noexcept {
-        return std::hash<std::string_view>{}(s);
-    }
-};
-
-struct TransparentStrEq {
-    using is_transparent = void;
-    bool operator()(std::string_view a, std::string_view b) const noexcept {
-        return a == b;
-    }
-};
-
-class LocArena {
-public:
-    void ReserveHint(size_t bytes) {
-        if (chunks_.empty() && bytes > 0) {
-            AllocChunk(bytes < 65536 ? 65536 : bytes);
-        }
-    }
-
-    uint8_t* AllocAligned8(size_t sz) {
-        size_t aligned = (sz + 7u) & ~size_t(7u);
-        if (chunks_.empty() || curOffset_ + aligned > curCap_) {
-            size_t nextCap = (aligned > 1048576) ? aligned : 1048576;
-            if (!AllocChunk(nextCap)) return nullptr;
-        }
-        uint8_t* ptr = chunks_.back() + curOffset_;
-        curOffset_ += aligned;
-        return ptr;
-    }
-
-    std::string_view InternKey(const char* data, size_t len) {
-        uint8_t* mem = AllocAligned8(len + 1);
-        if (!mem) return {};
-        if (len > 0) memcpy(mem, data, len);
-        mem[len] = '\0';
-        return std::string_view(reinterpret_cast<const char*>(mem), len);
-    }
-
-    PatchedText* AllocPatchedText(const char* data, size_t len) {
-        // 8-byte aligned -> low 2 bits are always 00 (required by Cobra ResourceEntry::data_ptr)
-        uint8_t* mem = AllocAligned8(sizeof(uint32_t) + len + 1);
-        if (!mem) return nullptr;
-        auto* pt = reinterpret_cast<PatchedText*>(mem);
-        pt->len = static_cast<uint32_t>(len);
-        if (len > 0) memcpy(pt->utf8, data, len);
-        pt->utf8[len] = '\0';
-        return pt;
-    }
-
-private:
-    bool AllocChunk(size_t cap) {
-        auto* p = static_cast<uint8_t*>(malloc(cap));
-        if (!p) return false;
-        chunks_.push_back(p);
-        curCap_ = cap;
-        curOffset_ = 0;
-        return true;
-    }
-
-    std::vector<uint8_t*> chunks_;
-    size_t curCap_ = 0;
-    size_t curOffset_ = 0;
-};
-
-static LocArena g_LocArena;
-static LocArena g_EnArena;
-static LocArena g_RuArena;
-static SRWLOCK  g_PatchDataLock = SRWLOCK_INIT;
-static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_LocPatches;
-static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_EnPatches;
-static std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq> g_RuPatches;
-static std::unordered_map<std::string, std::string, TransparentStrHash, TransparentStrEq>       g_RawPatches;
-static volatile LONG g_EnPackLoaded = 0;
-static volatile LONG g_RuPackLoaded = 0;
+static LocArena         g_LocArena;
+static LocArena         g_EnArena;
+static LocArena         g_RuArena;
+static SRWLOCK          g_PatchDataLock = SRWLOCK_INIT;
+static edloc::LocPatchMap g_LocPatches;
+static edloc::LocPatchMap g_EnPatches;
+static edloc::LocPatchMap g_RuPatches;
+static edloc::RawPatchMap g_RawPatches;
+static volatile LONG    g_EnPackLoaded = 0;
+static volatile LONG    g_RuPackLoaded = 0;
 
 // Custom EN-style Cyrillic font pack (ed_custom_fonts.gfx) & optional file availability
 static std::vector<uint8_t> g_CustomFontGfxBytes;
@@ -308,6 +241,7 @@ static volatile LONG g_CfgUiLangEn       = 0;  // 0=RU, 1=EN (auto-matched to cl
 static bool          g_CfgUiLangExplicit = false;
 static volatile LONG g_CfgCustomFonts    = 0;  // 0=off (Hypatia Sans Pro fallback), 1=use ed_custom_fonts.gfx (Telegrama+EuroCaps+Play/Jura) if present
 static volatile LONG g_CfgDisableFontFix = 0;  // 1=disable Cyrillic/square font replacement (keep stock game fonts, requires restart)
+static volatile LONG g_CfgEnKeyHints     = 1;  // 1=force EN-US (0x0409) keybind hint labels regardless of active keyboard layout
 static volatile LONG g_CfgOverlayLang    = 0;  // 0=Auto (client/OS lang), 1=RU, 2=EN
 static volatile LONG g_CfgDebugDump      = 0;  // 1=dump unique unpatched ASCII raw/3D strings to ed_raw_dump.log
 static float         g_UiCurveDeltaZ     = 0.15f; // curved panel edge offset (ui_fov_curve in ed_loc_config.ini)
@@ -317,10 +251,19 @@ static int           g_OverlayY        = 16;
 static int           g_OverlayHotkeyVk     = VK_F6; // default F6 (configurable via hotkey_vk in ed_loc_config.ini)
 static int           g_LoadedConfigVersion = 0;     // 0=legacy/absent, ED_FIX_CFG_VER=current
 static volatile LONG g_HooksInstalled      = 0;
-static constexpr LONG kHooksTotal          = 13;
+static constexpr LONG kHooksTotal          = 15;
 static HWND          g_OverlayHwnd         = nullptr;
+static HWND          g_ToastHwnd           = nullptr;
 static HANDLE        g_OverlayThread       = nullptr;
 static HWND          g_GameHwnd            = nullptr;
+static char          g_ExeVersionStr[64]   = "unknown";
+
+// Dynamic plugin manager (ed_plugin_loader.h)
+static edplug::PluginManager                 g_PluginMgr;
+static std::unordered_map<std::string, bool> g_PluginEnabledCfg;
+static std::unordered_map<std::string, int>  g_PluginHotkeys;
+static std::unordered_map<std::string, bool> g_PluginHkWasDown;
+static bool                                  g_PluginsDiscovered = false;
 
 struct TrackedLocEntry {
     uint64_t    origPtr = 0;
@@ -329,19 +272,19 @@ struct TrackedLocEntry {
 static SRWLOCK g_TrackedLock = SRWLOCK_INIT;
 static std::unordered_map<ResourceEntry*, TrackedLocEntry> g_TrackedEntries;
 
-static bool IsLocActive() {
-    if (g_CfgUiLangEn) return false;
-    if (!g_CfgEnableLoc) return false;
-    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0 && !g_CfgUiLangExplicit) return false;
-    return true;
+static edloc::LocPolicy CurrentLocPolicy() {
+    edloc::LocPolicy p{};
+    p.clientIsRussian = (g_ClientIsRussian != 0);
+    p.enableLoc       = (g_CfgEnableLoc != 0);
+    p.enableRaw       = (g_CfgEnableRaw != 0);
+    p.autoRuOnly      = (g_CfgAutoRuOnly != 0);
+    p.uiLangEn        = (g_CfgUiLangEn != 0);
+    p.uiLangExplicit  = g_CfgUiLangExplicit;
+    return p;
 }
 
-static bool IsRawActive() {
-    if (g_CfgUiLangEn) return false;
-    if (!g_CfgEnableRaw) return false;
-    if (g_CfgAutoRuOnly && g_ClientIsRussian == 0 && !g_CfgUiLangExplicit) return false;
-    return true;
-}
+static bool IsLocActive() { return edloc::IsLocActive(CurrentLocPolicy()); }
+static bool IsRawActive() { return edloc::IsRawActive(CurrentLocPolicy()); }
 
 static bool IsOverlayRussian() {
     const LONG mode = g_CfgOverlayLang;
@@ -367,11 +310,20 @@ static void SaveOverlayConfig() {
         fprintf(f, "ui_lang_en=%ld\n", g_CfgUiLangEn);
         fprintf(f, "custom_fonts=%ld\n", g_CfgCustomFonts);
         fprintf(f, "disable_font_fix=%ld\n", g_CfgDisableFontFix);
+        fprintf(f, "en_key_hints=%ld\n", g_CfgEnKeyHints);
         fprintf(f, "overlay_lang=%ld\n", g_CfgOverlayLang);
         fprintf(f, "debug_dump=%ld\n", g_CfgDebugDump);
         fprintf(f, "overlay_x=%d\n", g_OverlayX);
         fprintf(f, "overlay_y=%d\n", g_OverlayY);
         fprintf(f, "hotkey_vk=%d\n", g_OverlayHotkeyVk);
+        for (const auto& kv : g_PluginEnabledCfg) {
+            fprintf(f, "plugin_%s=%d\n", kv.first.c_str(), kv.second ? 1 : 0);
+        }
+        for (const auto& kv : g_PluginHotkeys) {
+            if (kv.second >= 8 && kv.second <= 254) {
+                fprintf(f, "hotkey_plugin_%s=%d\n", kv.first.c_str(), kv.second);
+            }
+        }
         fclose(f);
     }
 }
@@ -395,11 +347,29 @@ static void LoadOverlayConfig() {
         else if (sscanf_s(line, "ui_lang_en=%d", &v) == 1) { g_CfgUiLangEn = v ? 1 : 0; g_CfgUiLangExplicit = true; }
         else if (sscanf_s(line, "custom_fonts=%d", &v) == 1) g_CfgCustomFonts = v ? 1 : 0;
         else if (sscanf_s(line, "disable_font_fix=%d", &v) == 1) g_CfgDisableFontFix = v ? 1 : 0;
+        else if (sscanf_s(line, "en_key_hints=%d", &v) == 1) g_CfgEnKeyHints = v ? 1 : 0;
         else if (sscanf_s(line, "overlay_lang=%d", &v) == 1 && v >= 0 && v <= 2) g_CfgOverlayLang = v;
         else if (sscanf_s(line, "overlay_lang=%15s", sv, static_cast<unsigned>(sizeof(sv))) == 1) {
             if (_stricmp(sv, "auto") == 0) g_CfgOverlayLang = 0;
             else if (_stricmp(sv, "ru") == 0) g_CfgOverlayLang = 1;
             else if (_stricmp(sv, "en") == 0) g_CfgOverlayLang = 2;
+        }
+        else if (strncmp(line, "plugin_", 7) == 0) {
+            std::string pid;
+            bool pEn = true;
+            if (edloc::ParsePluginConfigLine(line, pid, pEn)) {
+                g_PluginEnabledCfg[pid] = pEn;
+            }
+        }
+        else if (strncmp(line, "hotkey_plugin_", 14) == 0) {
+            const char* eq = strchr(line + 14, '=');
+            if (eq && eq > line + 14) {
+                std::string pid(line + 14, static_cast<size_t>(eq - (line + 14)));
+                const int vk = atoi(eq + 1);
+                if (vk >= 8 && vk <= 254) {
+                    g_PluginHotkeys[pid] = vk;
+                }
+            }
         }
         else if (sscanf_s(line, "debug_dump=%d", &v) == 1) g_CfgDebugDump = v ? 1 : 0;
         else if (sscanf_s(line, "overlay_x=%d", &v) == 1) g_OverlayX = v;
@@ -413,44 +383,15 @@ static bool EnsureEnPackLoaded();
 static bool EnsureRuPackLoaded();
 
 static void ApplyLocActiveState() {
-    const bool enMode     = (g_CfgUiLangEn != 0);
-    const bool isRuClient = (g_ClientIsRussian != 0);
-    const bool needEnPack = (enMode && isRuClient);
-    const bool needRuPack = (!enMode && !isRuClient);
-    if (needEnPack) EnsureEnPackLoaded();
-    if (needRuPack) EnsureRuPackLoaded();
-    const bool active = IsLocActive();
+    const edloc::LocPolicy pol = CurrentLocPolicy();
+    if (pol.uiLangEn && pol.clientIsRussian)  EnsureEnPackLoaded();
+    if (!pol.uiLangEn && !pol.clientIsRussian) EnsureRuPackLoaded();
     AcquireSRWLockShared(&g_PatchDataLock);
     AcquireSRWLockShared(&g_TrackedLock);
     for (const auto& kv : g_TrackedEntries) {
         ResourceEntry* entry = kv.first;
-        uint64_t targetPtr = kv.second.origPtr;
-        if (needEnPack) {
-            auto it = g_EnPatches.find(std::string_view(kv.second.key));
-            if (it != g_EnPatches.end()) {
-                targetPtr = reinterpret_cast<uint64_t>(it->second);
-            }
-        } else if (needRuPack) {
-            bool found = false;
-            if (active) {
-                auto it = g_LocPatches.find(std::string_view(kv.second.key));
-                if (it != g_LocPatches.end()) {
-                    targetPtr = reinterpret_cast<uint64_t>(it->second);
-                    found = true;
-                }
-            }
-            if (!found) {
-                auto it = g_RuPatches.find(std::string_view(kv.second.key));
-                if (it != g_RuPatches.end()) {
-                    targetPtr = reinterpret_cast<uint64_t>(it->second);
-                }
-            }
-        } else if (!enMode && active) {
-            auto it = g_LocPatches.find(std::string_view(kv.second.key));
-            if (it != g_LocPatches.end()) {
-                targetPtr = reinterpret_cast<uint64_t>(it->second);
-            }
-        }
+        const PatchedText* ov = edloc::ResolveLocOverride(pol, kv.second.key, g_LocPatches, g_EnPatches, g_RuPatches);
+        const uint64_t targetPtr = ov ? reinterpret_cast<uint64_t>(ov) : kv.second.origPtr;
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&entry->data_ptr),
                               static_cast<LONG64>(targetPtr));
     }
@@ -462,9 +403,6 @@ static void RefreshOverlayUi() {
     HWND h = g_OverlayHwnd;
     if (h) InvalidateRect(h, nullptr, FALSE);
 }
-
-static void SkipWs(const char*& p, const char* end);
-static bool ParseJsonString(const char*& p, const char* end, std::string& out);
 
 static void LoadRawPatchJson() {
     wchar_t path[MAX_PATH] = {};
@@ -483,130 +421,14 @@ static void LoadRawPatchJson() {
     fread(buf.data(), 1, static_cast<size_t>(fsz), f);
     fclose(f);
 
-    const char* p   = buf.data();
-    const char* end = buf.data() + buf.size();
-    if (buf.size() >= 3 && static_cast<uint8_t>(p[0]) == 0xEF &&
-        static_cast<uint8_t>(p[1]) == 0xBB && static_cast<uint8_t>(p[2]) == 0xBF) {
-        p += 3;
-    }
-
-    SkipWs(p, end);
-    if (p >= end || *p != '{') return;
-    ++p;
-
-    size_t count = 0;
-    std::string key, val;
-    while (p < end) {
-        SkipWs(p, end);
-        if (p < end && *p == '}') break;
-        if (!ParseJsonString(p, end, key)) break;
-        SkipWs(p, end);
-        if (p >= end || *p != ':') break;
-        ++p;
-        if (!ParseJsonString(p, end, val)) break;
-        g_RawPatches[key] = val;
-        ++count;
-        SkipWs(p, end);
-        if (p < end && *p == ',') { ++p; continue; }
-        break;
-    }
+    const size_t count = edloc::ParseJsonStringMap(buf, [](const std::string& k, const std::string& v) {
+        g_RawPatches[k] = v;
+    });
     LogMsg("[raw] Loaded %zu exact-match overrides from ed_raw_patch.json", count);
 }
 
 static void InsertLocPatch(const char* keyData, size_t keyLen, const char* valData, size_t valLen) {
-    if (keyLen == 0) return;
-    auto* pt = g_LocArena.AllocPatchedText(valData, valLen);
-    if (!pt) return;
-    std::string_view sv(keyData, keyLen);
-    auto it = g_LocPatches.find(sv);
-    if (it != g_LocPatches.end()) {
-        it->second = pt; // Override existing key without duplicating key storage
-    } else {
-        std::string_view interned = g_LocArena.InternKey(keyData, keyLen);
-        if (!interned.empty()) {
-            g_LocPatches.emplace(interned, pt);
-        }
-    }
-}
-
-static void AppendUtf8(std::string& out, uint32_t cp) {
-    if (cp <= 0x7F) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-}
-
-static bool ParseHex4(const char* p, uint32_t& out) {
-    out = 0;
-    for (int i = 0; i < 4; ++i) {
-        char c = p[i];
-        uint32_t v = 0;
-        if (c >= '0' && c <= '9') v = c - '0';
-        else if (c >= 'a' && c <= 'f') v = 10 + (c - 'a');
-        else if (c >= 'A' && c <= 'F') v = 10 + (c - 'A');
-        else return false;
-        out = (out << 4) | v;
-    }
-    return true;
-}
-
-static void SkipWs(const char*& p, const char* end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
-}
-
-static bool ParseJsonString(const char*& p, const char* end, std::string& out) {
-    SkipWs(p, end);
-    if (p >= end || *p != '"') return false;
-    ++p;
-    out.clear();
-    while (p < end) {
-        char c = *p++;
-        if (c == '"') return true;
-        if (c == '\\') {
-            if (p >= end) return false;
-            char e = *p++;
-            switch (e) {
-                case '"':  out.push_back('"');  break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/');  break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u': {
-                    if (p + 4 > end) return false;
-                    uint32_t cp = 0;
-                    if (!ParseHex4(p, cp)) return false;
-                    p += 4;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
-                        uint32_t low = 0;
-                        if (ParseHex4(p + 2, low) && low >= 0xDC00 && low <= 0xDFFF) {
-                            p += 6;
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-                        }
-                    }
-                    AppendUtf8(out, cp);
-                    break;
-                }
-                default: return false;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return false;
+    edloc::InsertLocPatch(g_LocArena, g_LocPatches, keyData, keyLen, valData, valLen);
 }
 
 static bool LoadLocBinaryFile(const wchar_t* filename) {
@@ -630,42 +452,16 @@ static bool LoadLocBinaryFile(const wchar_t* filename) {
     }
     fclose(f);
 
-    // Header: "EDLP" + uint32 version (1) + uint32 count
-    if (memcmp(buf.data(), "EDLP", 4) != 0) return false;
-    uint32_t version = 0, count = 0;
-    memcpy(&version, buf.data() + 4, 4);
-    memcpy(&count, buf.data() + 8, 4);
-    if (version != 1) return false;
-
-    g_LocPatches.reserve(g_LocPatches.size() + count + 64);
-    g_LocArena.ReserveHint(buf.size() + static_cast<size_t>(count) * 16);
-
-    size_t pos = 12;
     size_t loaded = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (pos + 6 > buf.size()) break;
-        uint16_t kLen = 0;
-        uint32_t vLen = 0;
-        memcpy(&kLen, buf.data() + pos, 2);
-        memcpy(&vLen, buf.data() + pos + 2, 4);
-        pos += 6;
-        if (pos + kLen + vLen > buf.size()) break;
-        const char* kPtr = reinterpret_cast<const char*>(buf.data() + pos);
-        const char* vPtr = reinterpret_cast<const char*>(buf.data() + pos + kLen);
-        pos += static_cast<size_t>(kLen) + static_cast<size_t>(vLen);
-        InsertLocPatch(kPtr, kLen, vPtr, vLen);
-        ++loaded;
+    if (!edloc::ParseEdlpBuffer(buf.data(), buf.size(), g_LocArena, g_LocPatches, &loaded)) {
+        return false;
     }
-
     LogMsg("[loc] Loaded %zu patched strings from binary pack %ls", loaded, filename);
     return true;
 }
 
-static bool LoadEdlpPackLocked(
-    const wchar_t* filename,
-    LocArena& arena,
-    std::unordered_map<std::string_view, PatchedText*, TransparentStrHash, TransparentStrEq>& outMap,
-    const char* logTag) {
+static bool LoadEdlpPackLocked(const wchar_t* filename, LocArena& arena,
+                               edloc::LocPatchMap& outMap, const char* logTag) {
     wchar_t path[MAX_PATH] = {};
     if (!GetSiblingPath(filename, path)) return false;
     FILE* f = nullptr;
@@ -676,36 +472,9 @@ static bool LoadEdlpPackLocked(
     fseek(f, 0, SEEK_SET);
     if (fsz >= 12) {
         std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-        if (fread(buf.data(), 1, buf.size(), f) == buf.size() &&
-            memcmp(buf.data(), "EDLP", 4) == 0) {
-            uint32_t version = 0, count = 0;
-            memcpy(&version, buf.data() + 4, 4);
-            memcpy(&count, buf.data() + 8, 4);
-            if (version == 1) {
-                outMap.reserve(count + 64);
-                arena.ReserveHint(buf.size() + static_cast<size_t>(count) * 16);
-                size_t pos = 12;
-                size_t loaded = 0;
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (pos + 6 > buf.size()) break;
-                    uint16_t kLen = 0;
-                    uint32_t vLen = 0;
-                    memcpy(&kLen, buf.data() + pos, 2);
-                    memcpy(&vLen, buf.data() + pos + 2, 4);
-                    pos += 6;
-                    if (pos + kLen + vLen > buf.size()) break;
-                    const char* kPtr = reinterpret_cast<const char*>(buf.data() + pos);
-                    const char* vPtr = reinterpret_cast<const char*>(buf.data() + pos + kLen);
-                    pos += static_cast<size_t>(kLen) + static_cast<size_t>(vLen);
-                    auto* pt = arena.AllocPatchedText(vPtr, vLen);
-                    if (pt) {
-                        std::string_view interned = arena.InternKey(kPtr, kLen);
-                        if (!interned.empty()) {
-                            outMap.emplace(interned, pt);
-                            ++loaded;
-                        }
-                    }
-                }
+        if (fread(buf.data(), 1, buf.size(), f) == buf.size()) {
+            size_t loaded = 0;
+            if (edloc::ParseEdlpBuffer(buf.data(), buf.size(), arena, outMap, &loaded)) {
                 LogMsg("[%s] Loaded %zu UI strings from %ls", logTag, loaded, filename);
             }
         }
@@ -778,64 +547,21 @@ static bool LoadLocJsonFile(const wchar_t* filename) {
     fread(buf.data(), 1, static_cast<size_t>(fsz), f);
     fclose(f);
 
-    const char* p   = buf.data();
-    const char* end = buf.data() + buf.size();
-    // Skip optional UTF-8 BOM
-    if (buf.size() >= 3 && static_cast<uint8_t>(p[0]) == 0xEF &&
-        static_cast<uint8_t>(p[1]) == 0xBB && static_cast<uint8_t>(p[2]) == 0xBF) {
-        p += 3;
-    }
-
-    SkipWs(p, end);
-    if (p >= end || *p != '{') {
-        LogMsg("[loc] %ls: expected '{' at root.", filename);
-        return false;
-    }
-    ++p;
-
     // Pre-size map & arena for large JSON files (avoids rehashes & heap fragmentation)
     if (buf.size() > 65536) {
         g_LocPatches.reserve(g_LocPatches.size() + buf.size() / 80 + 64);
         g_LocArena.ReserveHint(buf.size());
     }
 
-    size_t count = 0;
-    std::string key, val;
-    while (p < end) {
-        SkipWs(p, end);
-        if (p < end && *p == '}') break;
-        if (!ParseJsonString(p, end, key)) {
-            LogMsg("[loc] %ls: parse error reading key after %zu entries.", filename, count);
-            break;
-        }
-        SkipWs(p, end);
-        if (p >= end || *p != ':') {
-            LogMsg("[loc] %ls: expected ':' after key '%s'.", filename, key.c_str());
-            break;
-        }
-        ++p;
-        if (!ParseJsonString(p, end, val)) {
-            LogMsg("[loc] %ls: parse error reading value for '%s'.", filename, key.c_str());
-            break;
-        }
-
-        // Normalize key to lowercase (matches Cobra OVL resource keys)
+    const size_t count = edloc::ParseJsonStringMap(buf, [](const std::string& rawKey, const std::string& val) {
+        std::string key = rawKey;
         for (char& ch : key) {
             if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 0x20);
         }
         InsertLocPatch(key.data(), key.size(), val.data(), val.size());
-        ++count;
-
-        SkipWs(p, end);
-        if (p < end && *p == ',') {
-            ++p;
-            continue;
-        }
-        if (p < end && *p == '}') break;
-        break;
-    }
+    });
     LogMsg("[loc] Loaded %zu patched strings from %ls", count, filename);
-    return true;
+    return count > 0;
 }
 
 static void LoadLocPatchJson() {
@@ -1623,30 +1349,27 @@ static ResourceEntry* __fastcall Hook_OverlayResourceDomainFind(
                 bool patched = false;
                 for (size_t off = 0; off <= 48; off += 8) {
                     uint8_t* ptrCandidate = *reinterpret_cast<uint8_t**>(base + off);
-                    if (reinterpret_cast<uintptr_t>(ptrCandidate) > 0x10000000ULL &&
+                    if (reinterpret_cast<uintptr_t>(ptrCandidate) > 0x10000ULL &&
                         !IsBadReadPtr(ptrCandidate, 8) &&
                         memcmp(ptrCandidate, "CFX\x1b", 4) == 0) {
-                        // Locate adjacent uint32 size field (either at off+8 or off-4/off-8)
-                        for (size_t sOff = 0; sOff <= 56; sOff += 4) {
-                            if (sOff == off || sOff == off + 4) continue;
-                            uint32_t v = *reinterpret_cast<uint32_t*>(base + sOff);
-                            if (v >= 100000 && v <= 500000) {
-                                // Copy IN-PLACE into Cobra's own buffer (do NOT replace ptr@+0x0,
-                                // because Cobra's GFxFile destructor calls Cobra::Free(ptr@+0x0) after parsing!).
-                                if (g_CustomFontGfxBytes.size() <= v) {
-                                    memcpy(ptrCandidate, g_CustomFontGfxBytes.data(), g_CustomFontGfxBytes.size());
-                                    *reinterpret_cast<uint32_t*>(base + sOff) = static_cast<uint32_t>(g_CustomFontGfxBytes.size());
-                                    LogMsg("[font] Replaced '%.*s' CFX in-place (ptr@+0x%zx=%p, size@+0x%zx: %u -> %zu bytes)",
-                                           static_cast<int>(n), c, off, ptrCandidate, sOff, v, g_CustomFontGfxBytes.size());
-                                    patched = true;
-                                } else {
-                                    LogMsg("[font] Error: ed_custom_fonts.gfx (%zu bytes) exceeds '%.*s' buffer (%u bytes)!",
-                                           g_CustomFontGfxBytes.size(), static_cast<int>(n), c, v);
-                                }
-                                break;
+                        // Locate matching uint32 size field adjacent to ptr (off + 8)
+                        const size_t sOff = off + 8;
+                        uint32_t v = *reinterpret_cast<uint32_t*>(base + sOff);
+                        if (v >= 100000 && v <= 500000) {
+                            // Copy IN-PLACE into Cobra's own buffer (do NOT replace ptr@+0x0,
+                            // because Cobra's GFxFile destructor calls Cobra::Free(ptr@+0x0) after parsing!).
+                            if (g_CustomFontGfxBytes.size() <= v) {
+                                memcpy(ptrCandidate, g_CustomFontGfxBytes.data(), g_CustomFontGfxBytes.size());
+                                *reinterpret_cast<uint32_t*>(base + sOff) = static_cast<uint32_t>(g_CustomFontGfxBytes.size());
+                                LogMsg("[font] Replaced '%.*s' CFX in-place (ptr@+0x%zx=%p, size@+0x%zx: %u -> %zu bytes)",
+                                       static_cast<int>(n), c, off, ptrCandidate, sOff, v, g_CustomFontGfxBytes.size());
+                                patched = true;
+                            } else {
+                                LogMsg("[font] Error: ed_custom_fonts.gfx (%zu bytes) exceeds '%.*s' buffer (%u bytes)!",
+                                       g_CustomFontGfxBytes.size(), static_cast<int>(n), c, v);
                             }
+                            break;
                         }
-                        if (patched) break;
                     }
                 }
                 if (!patched) {
@@ -2217,6 +1940,64 @@ static uint8_t* __fastcall Hook_LookupEngineerField(void* map, const char* key) 
 }
 
 // ============================================================================
+// Hook 8: GetKeyNamesForLayout (0x1405cae20 in 4.4.2.1)
+// Returns the cached 159-entry table of display key labels for a Windows
+// keyboard layout ID (called exclusively by GetKeyDisplayName 0x1405cb6c0).
+// Forcing layoutId = 0x0409 (EN-US QWERTY) keeps HUD/menu action prompts in
+// English regardless of active keyboard layout, without affecting chat input.
+// ============================================================================
+using GetKeyNamesForLayoutFn = void*(__fastcall*)(void* kbDev, uint32_t layoutId);
+static DetourN                g_KeyNamesDetour;
+static GetKeyNamesForLayoutFn g_OrigGetKeyNamesForLayout = nullptr;
+
+static void* __fastcall Hook_GetKeyNamesForLayout(void* kbDev, uint32_t layoutId) {
+    if (g_CfgEnKeyHints) {
+        layoutId = 0x00000409u; // EN-US QWERTY
+    }
+    return g_OrigGetKeyNamesForLayout(kbDev, layoutId);
+}
+
+// ============================================================================
+// Hook 9: GFx::Text::DocView::ParseHtml (0x14033df60 in 4.4.2.1)
+// Intercepts static DefineEditText initial HTML strings baked into SWFs
+// (such as "<p ...>RIGS</font></p>" in humanoid_hud) that bypass AS3 setters,
+// and applies matching entries from ed_raw_patch.json.
+// ============================================================================
+using ParseHtmlFn = bool(__fastcall*)(
+    void* docView, const char* pstr, size_t length, uint64_t a4,
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9);
+static DetourN     g_ParseHtmlDetour;
+static ParseHtmlFn g_OrigParseHtml = nullptr;
+
+static bool __fastcall Hook_ParseHtml(
+    void* docView, const char* pstr, size_t length, uint64_t a4,
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
+
+    if (IsRawActive() && pstr && length > 0 && length < 512) {
+        const std::string_view html(pstr, length);
+        size_t spanStart = 0, spanLen = 0;
+        if (edloc::ExtractSingleHtmlTextSpan(html, spanStart, spanLen)) {
+            std::string rebuilt;
+            bool found = false;
+            AcquireSRWLockShared(&g_PatchDataLock);
+            auto it = g_RawPatches.find(html.substr(spanStart, spanLen));
+            if (it != g_RawPatches.end()) {
+                rebuilt.reserve(length - spanLen + it->second.size());
+                rebuilt.append(html.data(), spanStart);
+                rebuilt.append(it->second);
+                rebuilt.append(html.data() + spanStart + spanLen, length - (spanStart + spanLen));
+                found = true;
+            }
+            ReleaseSRWLockShared(&g_PatchDataLock);
+            if (found) {
+                return g_OrigParseHtml(docView, rebuilt.c_str(), rebuilt.size(), a4, a5, a6, a7, a8, a9);
+            }
+        }
+    }
+    return g_OrigParseHtml(docView, pstr, length, a4, a5, a6, a7, a8, a9);
+}
+
+// ============================================================================
 // Draggable Top-Left Elite-themed Win32 Overlay (F6 toggle, live switches,
 // auto-RU client detection, hot-reload JSON, saved in ed_loc_config.ini)
 // ============================================================================
@@ -2233,9 +2014,244 @@ static void ReloadAllPatches() {
            g_LocPatches.size(), g_RawPatches.size());
 }
 
-static constexpr int kOvW = 296;
-static constexpr int kOvH = 340;
-static constexpr int kOvItemCount = 10;
+static void PluginHost_LogLine(const char* msg) {
+    if (msg) LogMsg("%s", msg);
+}
+
+static bool PluginHost_IsOverlayRussian() {
+    return IsOverlayRussian();
+}
+
+static bool PluginHost_IsOverlayOpen() {
+    return g_OverlayVisible != 0;
+}
+
+static const char* PluginHost_GetGameVersion() {
+    return ED_FIX_GAME_VER;
+}
+
+static SRWLOCK                                g_AobCacheLock = SRWLOCK_INIT;
+static TextSection                            g_CachedTextSec{};
+static bool                                   g_CachedTextInit = false;
+static std::unordered_map<std::string, uint8_t*> g_AobCache;
+
+static uint8_t* PluginHost_FindPattern(const int16_t* pat, size_t patLen) {
+    if (!pat || patLen < 3) return nullptr;
+    std::string key(reinterpret_cast<const char*>(pat), patLen * sizeof(int16_t));
+
+    AcquireSRWLockShared(&g_AobCacheLock);
+    if (g_CachedTextInit) {
+        auto it = g_AobCache.find(key);
+        if (it != g_AobCache.end()) {
+            uint8_t* res = it->second;
+            ReleaseSRWLockShared(&g_AobCacheLock);
+            return res;
+        }
+    }
+    ReleaseSRWLockShared(&g_AobCacheLock);
+
+    AcquireSRWLockExclusive(&g_AobCacheLock);
+    if (!g_CachedTextInit) {
+        g_CachedTextSec = GetTextSection(GetModuleHandleW(nullptr));
+        g_CachedTextInit = true;
+    }
+    auto it = g_AobCache.find(key);
+    if (it != g_AobCache.end()) {
+        uint8_t* res = it->second;
+        ReleaseSRWLockExclusive(&g_AobCacheLock);
+        return res;
+    }
+    uint8_t* found = FindPattern(g_CachedTextSec, pat, patLen);
+    g_AobCache.emplace(std::move(key), found);
+    ReleaseSRWLockExclusive(&g_AobCacheLock);
+    return found;
+}
+
+static bool PluginHost_GetGameTextSection(uint8_t** outStart, size_t* outSize) {
+    if (!outStart || !outSize) return false;
+    AcquireSRWLockShared(&g_AobCacheLock);
+    if (g_CachedTextInit) {
+        *outStart = g_CachedTextSec.start;
+        *outSize  = g_CachedTextSec.size;
+        ReleaseSRWLockShared(&g_AobCacheLock);
+        return *outStart != nullptr;
+    }
+    ReleaseSRWLockShared(&g_AobCacheLock);
+
+    AcquireSRWLockExclusive(&g_AobCacheLock);
+    if (!g_CachedTextInit) {
+        g_CachedTextSec  = GetTextSection(GetModuleHandleW(nullptr));
+        g_CachedTextInit = true;
+    }
+    *outStart = g_CachedTextSec.start;
+    *outSize  = g_CachedTextSec.size;
+    ReleaseSRWLockExclusive(&g_AobCacheLock);
+    return *outStart != nullptr;
+}
+
+static void ShowPluginToast(const wchar_t* text);
+
+static void PluginHost_ShowToast(const wchar_t* msg) {
+    ShowPluginToast(msg);
+}
+
+static EdPluginHostApi MakePluginHostApi() {
+    EdPluginHostApi api{};
+    api.apiVersion         = ED_PLUGIN_API_VERSION;
+    api.LogLine            = &PluginHost_LogLine;
+    api.IsOverlayRussian   = &PluginHost_IsOverlayRussian;
+    api.IsOverlayOpen      = &PluginHost_IsOverlayOpen;
+    api.structSize         = static_cast<uint32_t>(sizeof(EdPluginHostApi));
+    api.GetGameVersion     = &PluginHost_GetGameVersion;
+    api.FindPattern        = &PluginHost_FindPattern;
+    api.ShowToast          = &PluginHost_ShowToast;
+    api.GetGameTextSection = &PluginHost_GetGameTextSection;
+    return api;
+}
+
+static void DiscoverAndLoadPluginsOnce() {
+    if (g_PluginsDiscovered) return;
+    g_PluginsDiscovered = true;
+
+    wchar_t baseDir[MAX_PATH] = {};
+    if (!GetModuleFileNameW(g_SelfModule, baseDir, MAX_PATH)) return;
+    wchar_t* slash = wcsrchr(baseDir, L'\\');
+    if (!slash) return;
+    *slash = L'\0';
+
+    const EdPluginHostApi api = MakePluginHostApi();
+    const edplug::LoaderBackend backend = edplug::MakeWin32Backend(&PluginHost_LogLine);
+    bool cfgDirty = false;
+    g_PluginMgr.DiscoverAndLoad(baseDir, api, backend, g_PluginEnabledCfg, &cfgDirty);
+    if (cfgDirty) {
+        SaveOverlayConfig();
+    }
+
+    for (const auto& lp : g_PluginMgr.Plugins()) {
+        const int hkOk  = lp.SafeHooksInstalled();
+        const int hkTot = lp.SafeHooksTotal();
+        LogMsg("[plugins] Loaded '%s' v%s (enabled=%d, hooks=%d/%d, opts=%d)",
+               lp.id.c_str(), lp.version.c_str(), lp.enabled ? 1 : 0,
+               hkOk, hkTot, lp.SafeOptionCount());
+    }
+    LogMsg("[plugins] Discovery complete: %zu loaded, %zu failed.",
+           g_PluginMgr.Plugins().size(), g_PluginMgr.FailedPlugins().size());
+}
+
+// ============================================================================
+// Toast notification (non-activating 1.5s popup for plugin hotkeys / reload / API)
+// ============================================================================
+static constexpr UINT kMsgShowToast = WM_APP + 10;
+static SRWLOCK        g_ToastLock   = SRWLOCK_INIT;
+static wchar_t        g_ToastText[160] = {};
+
+static void ShowPluginToast(const wchar_t* text) {
+    if (!g_ToastHwnd || !text || !text[0]) return;
+    AcquireSRWLockExclusive(&g_ToastLock);
+    wcsncpy_s(g_ToastText, text, _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_ToastLock);
+    PostMessageW(g_ToastHwnd, kMsgShowToast, 0, 0);
+}
+
+static LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static HFONT s_ToastFont = nullptr;
+    switch (msg) {
+        case WM_CREATE:
+            s_ToastFont = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            return 0;
+        case kMsgShowToast: {
+            constexpr int kToastW = 290;
+            constexpr int kToastH = 32;
+            POINT refPt = { g_OverlayX + 10, g_OverlayY + 10 };
+            HMONITOR mon = MonitorFromPoint(refPt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            int tx = 20, ty = 20;
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+                tx = mi.rcWork.right - kToastW - 18;
+                ty = mi.rcWork.top + 18;
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, kToastW, kToastH,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            SetTimer(hwnd, 2, 1500, nullptr);
+            return 0;
+        }
+        case WM_TIMER:
+            if (wp == 2) {
+                KillTimer(hwnd, 2);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC screenDc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int cw = rc.right - rc.left;
+            const int ch = rc.bottom - rc.top;
+            HDC hdc = CreateCompatibleDC(screenDc);
+            HBITMAP bmp = CreateCompatibleBitmap(screenDc, cw > 0 ? cw : 1, ch > 0 ? ch : 1);
+            HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+            HBRUSH bg = CreateSolidBrush(RGB(18, 22, 30));
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+            HBRUSH br = CreateSolidBrush(RGB(255, 113, 0));
+            FrameRect(hdc, &rc, br);
+            RECT bar = { 1, 1, 5, rc.bottom - 1 };
+            FillRect(hdc, &bar, br);
+            DeleteObject(br);
+
+            wchar_t localTxt[160] = {};
+            AcquireSRWLockShared(&g_ToastLock);
+            wcsncpy_s(localTxt, g_ToastText, _TRUNCATE);
+            ReleaseSRWLockShared(&g_ToastLock);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SelectObject(hdc, s_ToastFont);
+            SetTextColor(hdc, RGB(240, 244, 248));
+            RECT txtRc = { 12, 0, rc.right - 8, rc.bottom };
+            DrawTextW(hdc, localTxt, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (cw > 0 && ch > 0) {
+                BitBlt(screenDc, 0, 0, cw, ch, hdc, 0, 0, SRCCOPY);
+            }
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DESTROY:
+            KillTimer(hwnd, 2);
+            if (s_ToastFont) DeleteObject(s_ToastFont);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static void OpenPluginFolder(const std::wstring& fullPath) {
+    if (fullPath.empty()) return;
+    std::wstring cmd = L"explorer.exe /select,\"" + fullPath + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static constexpr int kOvW             = 304;
+static constexpr int kSideW           = 256;
+static constexpr int kOvStaticItems   = 10; // items 0..9
+static constexpr int kOvPluginStartY  = 298;
+static constexpr int kOvRowH          = 24;
+static constexpr int kOvFailRowH      = 19;
 static constexpr RECT kRcTitle      = { 1, 1, kOvW - 1, 25 };
 static constexpr RECT kRcChkLoc     = { 10, 52, kOvW - 10, 74 };
 static constexpr RECT kRcChkRaw     = { 10, 76, kOvW - 10, 98 };
@@ -2247,9 +2263,81 @@ static constexpr RECT kRcFovInc     = { kOvW - 38, 148, kOvW - 10, 170 };
 static constexpr RECT kRcLangRow    = { 10, 172, kOvW - 10, 194 };
 static constexpr RECT kRcChkFont    = { 10, 196, kOvW - 10, 218 };
 static constexpr RECT kRcChkNoSq    = { 10, 220, kOvW - 10, 242 };
-static constexpr RECT kRcOvLangRow  = { 10, 244, kOvW - 10, 266 };
-static constexpr RECT kRcOvLangDec  = { kOvW - 96, 244, kOvW - 68, 266 };
-static constexpr RECT kRcBtnRel     = { 10, 274, 144, 302 };
+static constexpr RECT kRcChkEnKey   = { 10, 244, kOvW - 10, 266 };
+static constexpr RECT kRcOvLangRow  = { 10, 268, kOvW - 10, 290 };
+static constexpr RECT kRcOvLangDec  = { kOvW - 96, 268, kOvW - 68, 290 };
+
+// Side panel & hotkey capture state (overlay thread only)
+static int  g_SidePluginIdx          = -1;
+static bool g_FocusSide              = false;
+static int  g_SideSelected           = 0;
+static int  g_CaptureHotkeyPluginIdx = -1;
+
+static int GetPluginRowCount() {
+    return g_PluginMgr.Plugins().empty() ? 1 : static_cast<int>(g_PluginMgr.Plugins().size());
+}
+
+static int GetFailedSectionHeight() {
+    const size_t nf = g_PluginMgr.FailedPlugins().size();
+    return (nf > 0) ? (16 + static_cast<int>(nf) * kOvFailRowH + 4) : 0;
+}
+
+static int GetOvItemCount() {
+    // 9 static items (0..8) + loaded plugins + 1 Reload JSON button
+    return kOvStaticItems + static_cast<int>(g_PluginMgr.Plugins().size()) + 1;
+}
+
+static int GetOvReloadBtnIdx() {
+    return kOvStaticItems + static_cast<int>(g_PluginMgr.Plugins().size());
+}
+
+static RECT GetPluginRowRect(int idx) {
+    const int y = kOvPluginStartY + 14 + idx * kOvRowH;
+    return RECT{ 10, y, kOvW - 10, y + 22 };
+}
+
+static int GetFailedSectionTopY() {
+    return kOvPluginStartY + 14 + GetPluginRowCount() * kOvRowH + 4;
+}
+
+static RECT GetReloadBtnRect() {
+    const int y = kOvPluginStartY + 14 + GetPluginRowCount() * kOvRowH + GetFailedSectionHeight() + 8;
+    return RECT{ 10, y, 144, y + 28 };
+}
+
+static int GetSideItemCount() {
+    if (g_SidePluginIdx < 0 || g_SidePluginIdx >= static_cast<int>(g_PluginMgr.Plugins().size())) {
+        return 0;
+    }
+    const int optCnt = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)].SafeOptionCount();
+    return optCnt + 3; // plugin options + [Hotkey, Reload, Open folder]
+}
+
+static RECT GetSideRowRect(int sideIdx, int optCnt) {
+    const int x0 = kOvW + 10;
+    const int x1 = kOvW + kSideW - 10;
+    const int extraGap = (optCnt > 0 && sideIdx >= optCnt) ? 10 : 0;
+    const int y = 34 + sideIdx * kOvRowH + extraGap;
+    return RECT{ x0, y, x1, y + 22 };
+}
+
+static int GetOverlayWidth() {
+    return (g_SidePluginIdx >= 0 && g_SidePluginIdx < static_cast<int>(g_PluginMgr.Plugins().size()))
+        ? (kOvW + kSideW)
+        : kOvW;
+}
+
+static int GetOverlayHeight() {
+    const RECT rel = GetReloadBtnRect();
+    int h = rel.bottom + 36;
+    const int sideCnt = GetSideItemCount();
+    if (sideCnt > 0) {
+        const int optCnt = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)].SafeOptionCount();
+        const RECT lastSide = GetSideRowRect(sideCnt - 1, optCnt);
+        if (lastSide.bottom + 24 > h) h = lastSide.bottom + 24;
+    }
+    return h;
+}
 
 static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, bool dimmed, bool selected, const wchar_t* label) {
     if (selected) {
@@ -2286,7 +2374,7 @@ static void DrawCheckboxRow(HDC hdc, HFONT font, const RECT& rc, bool checked, b
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, dimmed ? RGB(130, 136, 146) : (selected ? RGB(255, 200, 130) : RGB(236, 240, 245)));
     RECT txtRc = { box.right + 8, rc.top + 2, rc.right, rc.bottom };
-    DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static void AdjustUiFovCurve(float delta) {
@@ -2337,20 +2425,33 @@ static void ActivateOverlayItem(int idx, int dir = 0) {
             InterlockedExchange(&g_CfgDisableFontFix, g_CfgDisableFontFix ? 0 : 1);
             SaveOverlayConfig();
             break;
-        case 8: {
+        case 8:
+            InterlockedExchange(&g_CfgEnKeyHints, g_CfgEnKeyHints ? 0 : 1);
+            SaveOverlayConfig();
+            break;
+        case 9: {
             LONG next = (dir < 0) ? ((g_CfgOverlayLang + 2) % 3) : ((g_CfgOverlayLang + 1) % 3);
             InterlockedExchange(&g_CfgOverlayLang, next);
             SaveOverlayConfig();
             break;
         }
-        case 9:
-            ReloadAllPatches();
+        default: {
+            const int reloadIdx = GetOvReloadBtnIdx();
+            if (idx >= kOvStaticItems && idx < reloadIdx) {
+                g_PluginMgr.Toggle(static_cast<size_t>(idx - kOvStaticItems), g_PluginEnabledCfg);
+                SaveOverlayConfig();
+            } else if (idx == reloadIdx) {
+                ReloadAllPatches();
+            }
             break;
+        }
     }
 }
 
 static void ClampOverlayToMonitor(HWND hwnd) {
-    POINT pt = { g_OverlayX + kOvW / 2, g_OverlayY + kOvH / 2 };
+    const int ovW = GetOverlayWidth();
+    const int ovH = GetOverlayHeight();
+    POINT pt = { g_OverlayX + ovW / 2, g_OverlayY + ovH / 2 };
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -2358,10 +2459,10 @@ static void ClampOverlayToMonitor(HWND hwnd) {
         const RECT& wa = mi.rcWork;
         int x = g_OverlayX;
         int y = g_OverlayY;
-        if (x + kOvW > wa.right)  x = wa.right - kOvW;
-        if (y + kOvH > wa.bottom) y = wa.bottom - kOvH;
-        if (x < wa.left)          x = wa.left;
-        if (y < wa.top)           y = wa.top;
+        if (x + ovW > wa.right)  x = wa.right - ovW;
+        if (y + ovH > wa.bottom) y = wa.bottom - ovH;
+        if (x < wa.left)         x = wa.left;
+        if (y < wa.top)          y = wa.top;
         if (x != g_OverlayX || y != g_OverlayY) {
             g_OverlayX = x;
             g_OverlayY = y;
@@ -2373,10 +2474,18 @@ static void ClampOverlayToMonitor(HWND hwnd) {
     }
 }
 
+static void UpdateOverlayWindowSize(HWND hwnd) {
+    if (!hwnd) return;
+    SetWindowPos(hwnd, nullptr, 0, 0, GetOverlayWidth(), GetOverlayHeight(),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ClampOverlayToMonitor(hwnd);
+}
+
 static void OpenOverlay(HWND hwnd) {
     RefreshAvailableFiles();
-    ClampOverlayToMonitor(hwnd);
+    UpdateOverlayWindowSize(hwnd);
     InterlockedExchange(&g_OverlayVisible, 1);
+    g_PluginMgr.NotifyOverlayToggled(true);
     ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(hwnd);
@@ -2385,7 +2494,9 @@ static void OpenOverlay(HWND hwnd) {
 }
 
 static void CloseOverlay(HWND hwnd, bool restoreGameFocus) {
+    g_CaptureHotkeyPluginIdx = -1;
     InterlockedExchange(&g_OverlayVisible, 0);
+    g_PluginMgr.NotifyOverlayToggled(false);
     ShowWindow(hwnd, SW_HIDE);
     if (restoreGameFocus && g_GameHwnd && IsWindow(g_GameHwnd)) {
         SetForegroundWindow(g_GameHwnd);
@@ -2417,6 +2528,89 @@ static void FormatHotkeyName(int vk, wchar_t outBuf[24]) {
     swprintf_s(outBuf, 24, L"VK %d", vk);
 }
 
+static bool IsModifierVk(WPARAM wp) {
+    switch (wp) {
+        case VK_SHIFT: case VK_CONTROL: case VK_MENU:
+        case VK_LSHIFT: case VK_RSHIFT:
+        case VK_LCONTROL: case VK_RCONTROL:
+        case VK_LMENU: case VK_RMENU:
+        case VK_LWIN: case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void ReloadPluginAt(int pluginIdx, HWND hwnd) {
+    if (pluginIdx < 0 || pluginIdx >= static_cast<int>(g_PluginMgr.Plugins().size())) return;
+    const bool ruUi = IsOverlayRussian();
+    const std::string  oldId   = g_PluginMgr.Plugins()[static_cast<size_t>(pluginIdx)].id;
+    const std::wstring oldName = ruUi
+        ? g_PluginMgr.Plugins()[static_cast<size_t>(pluginIdx)].nameRu
+        : g_PluginMgr.Plugins()[static_cast<size_t>(pluginIdx)].nameEn;
+
+    const EdPluginHostApi api = MakePluginHostApi();
+    const edplug::LoaderBackend backend = edplug::MakeWin32Backend(&PluginHost_LogLine);
+    bool cfgDirty = false;
+    const bool ok = g_PluginMgr.Reload(static_cast<size_t>(pluginIdx), api, backend, g_PluginEnabledCfg, &cfgDirty);
+    if (cfgDirty) SaveOverlayConfig();
+
+    if (ok) {
+        int newIdx = -1;
+        for (int i = 0; i < static_cast<int>(g_PluginMgr.Plugins().size()); ++i) {
+            if (g_PluginMgr.Plugins()[static_cast<size_t>(i)].id == oldId) {
+                newIdx = i;
+                break;
+            }
+        }
+        if (g_SidePluginIdx == pluginIdx) {
+            g_SidePluginIdx = newIdx;
+            if (newIdx < 0) g_FocusSide = false;
+            else {
+                const int sc = GetSideItemCount();
+                if (g_SideSelected >= sc) g_SideSelected = (sc > 0) ? (sc - 1) : 0;
+            }
+        }
+        wchar_t msg[160] = {};
+        swprintf_s(msg, ruUi ? L"%s: перезагружен" : L"%s: reloaded", oldName.c_str());
+        ShowPluginToast(msg);
+    } else {
+        if (g_SidePluginIdx == pluginIdx) {
+            g_SidePluginIdx = -1;
+            g_FocusSide = false;
+        }
+        wchar_t msg[160] = {};
+        swprintf_s(msg, ruUi ? L"%s: ошибка перезагрузки" : L"%s: reload failed", oldName.c_str());
+        ShowPluginToast(msg);
+    }
+    UpdateOverlayWindowSize(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void ActivateSideItem(int sideIdx, int dir, HWND hwnd) {
+    if (g_SidePluginIdx < 0 || g_SidePluginIdx >= static_cast<int>(g_PluginMgr.Plugins().size())) return;
+    const auto& p = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)];
+    const int optCnt = p.SafeOptionCount();
+    if (sideIdx >= 0 && sideIdx < optCnt) {
+        EdPluginOption opt{};
+        if (p.SafeGetOption(sideIdx, &opt) && opt.type == ED_OPT_TEXT) {
+            const bool ruUi = IsOverlayRussian();
+            ShowPluginToast(ruUi ? L"Текст настраивается в ED-Switcher" : L"Edit text fields in ED-Switcher");
+        } else {
+            p.SafeStepOption(sideIdx, dir);
+        }
+    } else if (sideIdx == optCnt) {
+        // Hotkey bind
+        g_CaptureHotkeyPluginIdx = g_SidePluginIdx;
+    } else if (sideIdx == optCnt + 1) {
+        // Reload plugin
+        ReloadPluginAt(g_SidePluginIdx, hwnd);
+    } else if (sideIdx == optCnt + 2) {
+        // Open plugin folder
+        OpenPluginFolder(p.fullPath);
+    }
+}
+
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static HFONT s_Font = nullptr;
     static HFONT s_FontBold = nullptr;
@@ -2444,13 +2638,13 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (fg) GetWindowThreadProcessId(fg, &fgPid);
             const bool ourProcFocused = (fgPid == GetCurrentProcessId());
 
-            if (ourProcFocused && fg != hwnd) {
+            if (ourProcFocused && fg != hwnd && fg != g_ToastHwnd) {
                 g_GameHwnd = fg;
             }
 
             if (ourProcFocused) {
                 bool hkDown = (GetAsyncKeyState(g_OverlayHotkeyVk) & 0x8000) != 0;
-                if (hkDown && !s_HkWasDown) {
+                if (hkDown && !s_HkWasDown && g_CaptureHotkeyPluginIdx < 0) {
                     if (g_OverlayVisible) {
                         CloseOverlay(hwnd, true);
                     } else {
@@ -2458,8 +2652,33 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     }
                 }
                 s_HkWasDown = hkDown;
+
+                // Centralized plugin hotkeys (active in-game when F6 overlay is closed)
+                if (!g_OverlayVisible && !g_PluginHotkeys.empty()) {
+                    const auto& plugins = g_PluginMgr.Plugins();
+                    for (size_t i = 0; i < plugins.size(); ++i) {
+                        auto it = g_PluginHotkeys.find(plugins[i].id);
+                        if (it == g_PluginHotkeys.end() || it->second < 8 || it->second > 254) continue;
+                        const bool down = (GetAsyncKeyState(it->second) & 0x8000) != 0;
+                        bool& wasDown = g_PluginHkWasDown[plugins[i].id];
+                        if (down && !wasDown) {
+                            g_PluginMgr.Toggle(i, g_PluginEnabledCfg);
+                            SaveOverlayConfig();
+                            const bool ruUi = IsOverlayRussian();
+                            const wchar_t* pname = ruUi ? plugins[i].nameRu.c_str() : plugins[i].nameEn.c_str();
+                            const wchar_t* stStr = ruUi
+                                ? (plugins[i].enabled ? L"ВКЛ" : L"ВЫКЛ")
+                                : (plugins[i].enabled ? L"ON" : L"OFF");
+                            wchar_t toastBuf[160] = {};
+                            swprintf_s(toastBuf, L"%s: %s", pname, stStr);
+                            ShowPluginToast(toastBuf);
+                        }
+                        wasDown = down;
+                    }
+                }
             } else {
                 s_HkWasDown = false;
+                for (auto& kv : g_PluginHkWasDown) kv.second = false;
                 if (IsWindowVisible(hwnd)) {
                     CloseOverlay(hwnd, false);
                 }
@@ -2473,30 +2692,136 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         }
         case WM_KEYDOWN: {
+            // Hotkey capture mode for a plugin
+            if (g_CaptureHotkeyPluginIdx >= 0) {
+                if (IsModifierVk(wp)) return 0;
+                if (g_CaptureHotkeyPluginIdx < static_cast<int>(g_PluginMgr.Plugins().size())) {
+                    const std::string& pid = g_PluginMgr.Plugins()[static_cast<size_t>(g_CaptureHotkeyPluginIdx)].id;
+                    if (wp == VK_ESCAPE) {
+                        g_PluginHotkeys.erase(pid);
+                        g_PluginHkWasDown.erase(pid);
+                        SaveOverlayConfig();
+                    } else if (wp >= 8 && wp <= 254 && static_cast<int>(wp) != g_OverlayHotkeyVk) {
+                        g_PluginHotkeys[pid] = static_cast<int>(wp);
+                        g_PluginHkWasDown[pid] = true;
+                        SaveOverlayConfig();
+                    }
+                }
+                g_CaptureHotkeyPluginIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            // Side panel keyboard navigation
+            if (g_FocusSide && g_SidePluginIdx >= 0) {
+                const int sideCnt = GetSideItemCount();
+                if (sideCnt <= 0) {
+                    g_FocusSide = false;
+                    g_SidePluginIdx = -1;
+                    UpdateOverlayWindowSize(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                const auto& p = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)];
+                const int optCnt = p.SafeOptionCount();
+                if (wp == VK_UP) {
+                    g_SideSelected = (g_SideSelected + sideCnt - 1) % sideCnt;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (wp == VK_DOWN) {
+                    g_SideSelected = (g_SideSelected + 1) % sideCnt;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (wp == VK_LEFT) {
+                    bool handledChoice = false;
+                    if (g_SideSelected < optCnt) {
+                        EdPluginOption opt{};
+                        if (p.SafeGetOption(g_SideSelected, &opt) && opt.type == ED_OPT_CHOICE) {
+                            ActivateSideItem(g_SideSelected, -1, hwnd);
+                            handledChoice = true;
+                        }
+                    }
+                    if (!handledChoice) {
+                        g_FocusSide = false;
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (wp == VK_RIGHT) {
+                    if (g_SideSelected < optCnt) {
+                        EdPluginOption opt{};
+                        if (p.SafeGetOption(g_SideSelected, &opt) && opt.type == ED_OPT_CHOICE) {
+                            ActivateSideItem(g_SideSelected, +1, hwnd);
+                        }
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (wp == VK_RETURN || wp == VK_SPACE) {
+                    ActivateSideItem(g_SideSelected, 0, hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (wp == VK_ESCAPE) {
+                    g_FocusSide = false;
+                    g_SidePluginIdx = -1;
+                    UpdateOverlayWindowSize(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            // Main column keyboard navigation
+            const int itemCnt = GetOvItemCount();
+            if (s_Selected >= itemCnt) s_Selected = itemCnt - 1;
+            const int reloadIdx = GetOvReloadBtnIdx();
+            const bool onPlugin = (s_Selected >= kOvStaticItems && s_Selected < reloadIdx);
+            const int pluginIdx = onPlugin ? (s_Selected - kOvStaticItems) : -1;
+
             if (wp == VK_UP) {
-                s_Selected = (s_Selected + kOvItemCount - 1) % kOvItemCount;
+                s_Selected = (s_Selected + itemCnt - 1) % itemCnt;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_DOWN) {
-                s_Selected = (s_Selected + 1) % kOvItemCount;
+                s_Selected = (s_Selected + 1) % itemCnt;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_LEFT) {
-                ActivateOverlayItem(s_Selected, -1);
+                if (onPlugin && g_SidePluginIdx >= 0) {
+                    g_SidePluginIdx = -1;
+                    g_FocusSide = false;
+                    UpdateOverlayWindowSize(hwnd);
+                } else {
+                    ActivateOverlayItem(s_Selected, -1);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_RIGHT) {
-                ActivateOverlayItem(s_Selected, +1);
+                if (onPlugin) {
+                    g_SidePluginIdx = pluginIdx;
+                    g_FocusSide = true;
+                    g_SideSelected = 0;
+                    UpdateOverlayWindowSize(hwnd);
+                } else {
+                    ActivateOverlayItem(s_Selected, +1);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == VK_RETURN || wp == VK_SPACE) {
                 ActivateOverlayItem(s_Selected, 0);
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (onPlugin && wp == 'R') {
+                ReloadPluginAt(pluginIdx, hwnd);
+            } else if (onPlugin && wp == 'H') {
+                g_CaptureHotkeyPluginIdx = pluginIdx;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (onPlugin && wp == 'O') {
+                OpenPluginFolder(g_PluginMgr.Plugins()[static_cast<size_t>(pluginIdx)].fullPath);
             } else if (wp == VK_ESCAPE) {
-                CloseOverlay(hwnd, true);
+                if (g_SidePluginIdx >= 0) {
+                    g_SidePluginIdx = -1;
+                    g_FocusSide = false;
+                    UpdateOverlayWindowSize(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    CloseOverlay(hwnd, true);
+                }
             }
             return 0;
         }
         case WM_NCHITTEST: {
             POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
             ScreenToClient(hwnd, &pt);
-            if (PtInRect(&kRcTitle, pt)) return HTCAPTION;
+            RECT titleRc = { 1, 1, GetOverlayWidth() - 1, 25 };
+            if (PtInRect(&titleRc, pt)) return HTCAPTION;
             return HTCLIENT;
         }
         case WM_EXITSIZEMOVE: {
@@ -2508,8 +2833,50 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         }
+        case WM_RBUTTONDOWN: {
+            POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            for (int i = 0; i < static_cast<int>(g_PluginMgr.Plugins().size()); ++i) {
+                const RECT rcP = GetPluginRowRect(i);
+                if (PtInRect(&rcP, pt)) {
+                    s_Selected = kOvStaticItems + i;
+                    ReloadPluginAt(i, hwnd);
+                    break;
+                }
+            }
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            g_CaptureHotkeyPluginIdx = -1;
+
+            // Click inside side panel
+            if (g_SidePluginIdx >= 0 && pt.x >= kOvW &&
+                g_SidePluginIdx < static_cast<int>(g_PluginMgr.Plugins().size())) {
+                g_FocusSide = true;
+                const auto& p = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)];
+                const int optCnt = p.SafeOptionCount();
+                const int sideCnt = optCnt + 3;
+                for (int si = 0; si < sideCnt; ++si) {
+                    const RECT rcS = GetSideRowRect(si, optCnt);
+                    if (PtInRect(&rcS, pt)) {
+                        g_SideSelected = si;
+                        int dir = 0;
+                        if (si < optCnt) {
+                            EdPluginOption opt{};
+                            if (p.SafeGetOption(si, &opt) && opt.type == ED_OPT_CHOICE) {
+                                const int valMid = rcS.right - 44;
+                                dir = (pt.x < valMid) ? -1 : +1;
+                            }
+                        }
+                        ActivateSideItem(si, dir, hwnd);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        break;
+                    }
+                }
+                return 0;
+            }
+
+            g_FocusSide = false;
             if (PtInRect(&kRcChkLoc, pt)) {
                 s_Selected = 0;
                 ActivateOverlayItem(0);
@@ -2549,35 +2916,75 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 s_Selected = 7;
                 ActivateOverlayItem(7);
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcOvLangDec, pt)) {
+            } else if (PtInRect(&kRcChkEnKey, pt)) {
                 s_Selected = 8;
-                ActivateOverlayItem(8, -1);
+                ActivateOverlayItem(8);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (PtInRect(&kRcOvLangDec, pt)) {
+                s_Selected = 9;
+                ActivateOverlayItem(9, -1);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (PtInRect(&kRcOvLangRow, pt)) {
-                s_Selected = 8;
-                ActivateOverlayItem(8, +1);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (PtInRect(&kRcBtnRel, pt)) {
                 s_Selected = 9;
-                ActivateOverlayItem(9);
+                ActivateOverlayItem(9, +1);
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                const RECT rcRel = GetReloadBtnRect();
+                if (PtInRect(&rcRel, pt)) {
+                    s_Selected = GetOvReloadBtnIdx();
+                    ActivateOverlayItem(s_Selected);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    for (int i = 0; i < static_cast<int>(g_PluginMgr.Plugins().size()); ++i) {
+                        const RECT rcP = GetPluginRowRect(i);
+                        if (PtInRect(&rcP, pt)) {
+                            s_Selected = kOvStaticItems + i;
+                            // Clicking the right-side arrow area opens/toggles the side panel
+                            if (pt.x >= rcP.right - 22) {
+                                if (g_SidePluginIdx == i) {
+                                    g_SidePluginIdx = -1;
+                                    g_FocusSide = false;
+                                } else {
+                                    g_SidePluginIdx = i;
+                                    g_FocusSide = true;
+                                    g_SideSelected = 0;
+                                }
+                                UpdateOverlayWindowSize(hwnd);
+                            } else {
+                                ActivateOverlayItem(s_Selected);
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            break;
+                        }
+                    }
+                }
             }
             return 0;
         }
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hwnd, &ps);
+            HDC screenDc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
+            const int cw = rc.right - rc.left;
+            const int ch = rc.bottom - rc.top;
+            HDC hdc = CreateCompatibleDC(screenDc);
+            HBITMAP bmp = CreateCompatibleBitmap(screenDc, cw > 0 ? cw : 1, ch > 0 ? ch : 1);
+            HGDIOBJ oldBmp = SelectObject(hdc, bmp);
             const bool ruUi = IsOverlayRussian();
+            const bool hasSide = (g_SidePluginIdx >= 0 &&
+                                  g_SidePluginIdx < static_cast<int>(g_PluginMgr.Plugins().size()));
 
             // Background & orange border
             HBRUSH bg = CreateSolidBrush(RGB(16, 20, 26));
             FillRect(hdc, &rc, bg);
             DeleteObject(bg);
 
+            RECT titleFull = { 1, 1, rc.right - 1, 25 };
             HBRUSH titleBg = CreateSolidBrush(RGB(42, 23, 8));
-            FillRect(hdc, &kRcTitle, titleBg);
+            FillRect(hdc, &titleFull, titleBg);
             DeleteObject(titleBg);
 
             HBRUSH border = CreateSolidBrush(RGB(255, 113, 0));
@@ -2632,17 +3039,18 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
 
             // Checkboxes
-            DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, s_Selected == 0,
+            const bool mainFocus = !g_FocusSide;
+            DrawCheckboxRow(hdc, s_Font, kRcChkLoc,  g_CfgEnableLoc != 0,  autoBlocked, mainFocus && s_Selected == 0,
                             ruUi ? L"Патч локализации (:txt)" : L"Localization patch (:txt)");
-            DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, s_Selected == 1,
+            DrawCheckboxRow(hdc, s_Font, kRcChkRaw,  g_CfgEnableRaw != 0,  autoBlocked, mainFocus && s_Selected == 1,
                             ruUi ? L"3D-табло и сырые строки" : L"3D signs & raw strings");
-            DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       s_Selected == 2,
+            DrawCheckboxRow(hdc, s_Font, kRcChkAuto, g_CfgAutoRuOnly != 0, false,       mainFocus && s_Selected == 2,
                             ruUi ? L"Только для RU-клиента (авто)" : L"RU client only (auto)");
-            DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       s_Selected == 3,
+            DrawCheckboxRow(hdc, s_Font, kRcChkFov,  g_CfgClampFov != 0,   false,       mainFocus && s_Selected == 3,
                             ruUi ? L"Фикс UI при высоком FOV" : L"High-FOV UI edge fix");
 
             // Live UI FOV curve stepper row (item #4)
-            if (s_Selected == 4) {
+            if (mainFocus && s_Selected == 4) {
                 RECT hi = { kRcFovStep.left - 4, kRcFovStep.top, kRcFovStep.right + 4, kRcFovStep.bottom };
                 HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
                 FillRect(hdc, &hi, hiBg);
@@ -2654,7 +3062,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             SelectObject(hdc, s_Font);
             const bool fovDim = (g_CfgClampFov == 0);
-            SetTextColor(hdc, fovDim ? RGB(120, 126, 136) : (s_Selected == 4 ? RGB(255, 200, 130) : RGB(210, 218, 226)));
+            SetTextColor(hdc, fovDim ? RGB(120, 126, 136) : ((mainFocus && s_Selected == 4) ? RGB(255, 200, 130) : RGB(210, 218, 226)));
             RECT rcStepLbl = { kRcFovStep.left + 24, kRcFovStep.top + 1, kRcFovDec.left - 4, kRcFovStep.bottom };
             DrawTextW(hdc, ruUi ? L"Отступ UI (FOV):" : L"UI curve (FOV):", -1, &rcStepLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -2665,7 +3073,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             DrawTextW(hdc, valBuf, -1, &rcStepVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             // Live UI Language switcher row (item #5)
-            if (s_Selected == 5) {
+            if (mainFocus && s_Selected == 5) {
                 RECT hi = { kRcLangRow.left - 4, kRcLangRow.top, kRcLangRow.right + 4, kRcLangRow.bottom };
                 HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
                 FillRect(hdc, &hi, hiBg);
@@ -2678,7 +3086,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             const bool needEnMissing = (g_CfgUiLangEn != 0 && isRu != 0 && !g_HasEnPackFile);
             const bool needRuMissing = (g_CfgUiLangEn == 0 && isRu == 0 && !g_HasRuPackFile);
             const bool langPackMissing = needEnMissing || needRuMissing;
-            SetTextColor(hdc, langPackMissing ? RGB(210, 130, 80) : (s_Selected == 5 ? RGB(255, 200, 130) : RGB(236, 240, 245)));
+            SetTextColor(hdc, langPackMissing ? RGB(210, 130, 80) : ((mainFocus && s_Selected == 5) ? RGB(255, 200, 130) : RGB(236, 240, 245)));
             RECT rcLangLbl = { kRcLangRow.left + 4, kRcLangRow.top + 1, kRcFovDec.left - 4, kRcLangRow.bottom };
             const wchar_t* langRowLbl = langPackMissing
                 ? (ruUi ? L"Язык UI (нет .bin):" : L"Game UI (no .bin):")
@@ -2697,17 +3105,21 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 : (fontRestartPending
                     ? (ruUi ? L"Шрифт EN-стиль (рестарт*)" : L"EN-style font (restart*)")
                     : (ruUi ? L"Шрифт EN-стиль (рестарт)"  : L"EN-style font (restart)"));
-            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, fontMissing || fontDisabled, s_Selected == 6, fontLbl);
+            DrawCheckboxRow(hdc, s_Font, kRcChkFont, g_CfgCustomFonts != 0, fontMissing || fontDisabled, mainFocus && s_Selected == 6, fontLbl);
 
             // Disable square/font fix checkbox (item #7)
             const bool noSqRestartPending = ((g_CfgDisableFontFix == 0) != g_FontFixActive);
             const wchar_t* noSqLbl = noSqRestartPending
                 ? (ruUi ? L"Откл. фикс квадратов (рестарт*)" : L"Disable square fix (restart*)")
                 : (ruUi ? L"Откл. фикс квадратов (рестарт)"  : L"Disable square fix (restart)");
-            DrawCheckboxRow(hdc, s_Font, kRcChkNoSq, g_CfgDisableFontFix != 0, false, s_Selected == 7, noSqLbl);
+            DrawCheckboxRow(hdc, s_Font, kRcChkNoSq, g_CfgDisableFontFix != 0, false, mainFocus && s_Selected == 7, noSqLbl);
 
-            // Overlay Language switcher row (item #8)
-            if (s_Selected == 8) {
+            // Force EN keybind hints checkbox (item #8)
+            DrawCheckboxRow(hdc, s_Font, kRcChkEnKey, g_CfgEnKeyHints != 0, false, mainFocus && s_Selected == 8,
+                            ruUi ? L"Подсказки клавиш только EN" : L"EN-only keybind hints");
+
+            // Overlay Language switcher row (item #9)
+            if (mainFocus && s_Selected == 9) {
                 RECT hi = { kRcOvLangRow.left - 4, kRcOvLangRow.top, kRcOvLangRow.right + 4, kRcOvLangRow.bottom };
                 HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
                 FillRect(hdc, &hi, hiBg);
@@ -2718,7 +3130,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 DeleteObject(barBr);
             }
             SelectObject(hdc, s_Font);
-            SetTextColor(hdc, s_Selected == 8 ? RGB(255, 200, 130) : RGB(236, 240, 245));
+            SetTextColor(hdc, (mainFocus && s_Selected == 9) ? RGB(255, 200, 130) : RGB(236, 240, 245));
             RECT rcOvLangLbl = { kRcOvLangRow.left + 4, kRcOvLangRow.top + 1, kRcFovDec.left - 4, kRcOvLangRow.bottom };
             DrawTextW(hdc, ruUi ? L"Язык оверлея:" : L"Overlay lang:", -1, &rcOvLangLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             const LONG ovLang = g_CfgOverlayLang;
@@ -2730,37 +3142,296 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             RECT rcOvLangVal = { kRcFovDec.left, kRcOvLangRow.top + 1, kRcFovInc.right, kRcOvLangRow.bottom };
             DrawTextW(hdc, ovLangVal, -1, &rcOvLangVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // Reload button (item #9)
-            HBRUSH btnBg = CreateSolidBrush(s_Selected == 9 ? RGB(64, 38, 16) : RGB(34, 42, 54));
-            FillRect(hdc, &kRcBtnRel, btnBg);
+            // Dynamic Plugins section
+            {
+                RECT divRc = { 10, kOvPluginStartY - 3, kOvW - 10, kOvPluginStartY - 2 };
+                HBRUSH divBr = CreateSolidBrush(RGB(56, 44, 32));
+                FillRect(hdc, &divRc, divBr);
+                DeleteObject(divBr);
+
+                SelectObject(hdc, s_FontSmall);
+                SetTextColor(hdc, RGB(190, 140, 86));
+                RECT secRc = { 10, kOvPluginStartY - 1, kOvW - 10, kOvPluginStartY + 13 };
+                DrawTextW(hdc, ruUi ? L"Дополнения (→ опции, ПКМ/R перезагр.)" : L"Plugins (→ opts, RMB/R reload)",
+                          -1, &secRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            if (g_PluginMgr.Plugins().empty()) {
+                SelectObject(hdc, s_FontSmall);
+                SetTextColor(hdc, RGB(120, 128, 138));
+                RECT rcEmpty = GetPluginRowRect(0);
+                DrawTextW(hdc, ruUi ? L"Нет плагинов (plugins\\)" : L"No plugins (plugins\\)",
+                          -1, &rcEmpty, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                const auto& plugins = g_PluginMgr.Plugins();
+                for (int i = 0; i < static_cast<int>(plugins.size()); ++i) {
+                    const auto& p = plugins[static_cast<size_t>(i)];
+                    const RECT rcP = GetPluginRowRect(i);
+                    const wchar_t* lbl = ruUi ? p.nameRu.c_str() : p.nameEn.c_str();
+                    const int hkTot  = p.SafeHooksTotal();
+                    const int hkOk   = p.SafeHooksInstalled();
+                    const int optCnt = p.SafeOptionCount();
+                    const bool badHooks = (hkTot > 0 && hkOk < hkTot);
+                    auto hkIt = g_PluginHotkeys.find(p.id);
+                    const bool hasBind = (hkIt != g_PluginHotkeys.end() && hkIt->second >= 8);
+
+                    int rightReserve = 18; // side-panel arrow
+                    if (hkTot > 0 || p.versionMismatch) rightReserve += 36;
+                    if (hasBind || g_CaptureHotkeyPluginIdx == i) rightReserve += 38;
+
+                    RECT rcRow = rcP;
+                    rcRow.right -= rightReserve;
+                    DrawCheckboxRow(hdc, s_Font, rcRow, p.enabled, false,
+                                    (mainFocus && s_Selected == (kOvStaticItems + i)) || (g_SidePluginIdx == i), lbl);
+
+                    int curRight = rcP.right;
+                    // Side-panel indicator arrow (▸)
+                    {
+                        SelectObject(hdc, s_Font);
+                        SetTextColor(hdc, (g_SidePluginIdx == i) ? RGB(255, 160, 50)
+                                        : (optCnt > 0 ? RGB(220, 160, 80) : RGB(95, 105, 118)));
+                        RECT rcArr = { curRight - 16, rcP.top + 1, curRight, rcP.bottom };
+                        DrawTextW(hdc, (g_SidePluginIdx == i) ? L"▾" : L"▸", -1, &rcArr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                        curRight -= 18;
+                    }
+                    // Hooks / version mismatch badge
+                    if (hkTot > 0 || p.versionMismatch) {
+                        SelectObject(hdc, s_FontSmall);
+                        SetTextColor(hdc, (badHooks || p.versionMismatch) ? RGB(255, 95, 75) : RGB(120, 210, 150));
+                        wchar_t hkBuf[24] = {};
+                        if (hkTot > 0) {
+                            swprintf_s(hkBuf, p.versionMismatch ? L"⚠%d/%d" : L"%d/%d", hkOk, hkTot);
+                        } else {
+                            wcscpy_s(hkBuf, L"⚠ver");
+                        }
+                        RECT rcBadge = { curRight - 36, rcP.top + 2, curRight, rcP.bottom };
+                        DrawTextW(hdc, hkBuf, -1, &rcBadge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                        curRight -= 36;
+                    }
+                    // Hotkey badge
+                    if (g_CaptureHotkeyPluginIdx == i || hasBind) {
+                        SelectObject(hdc, s_FontSmall);
+                        wchar_t bBuf[28] = {};
+                        if (g_CaptureHotkeyPluginIdx == i) {
+                            SetTextColor(hdc, RGB(255, 180, 60));
+                            wcscpy_s(bBuf, L"[...]");
+                        } else {
+                            SetTextColor(hdc, RGB(150, 185, 225));
+                            wchar_t kn[24] = {};
+                            FormatHotkeyName(hkIt->second, kn);
+                            swprintf_s(bBuf, L"[%s]", kn);
+                        }
+                        RECT rcHk = { curRight - 38, rcP.top + 2, curRight, rcP.bottom };
+                        DrawTextW(hdc, bBuf, -1, &rcHk, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
+            }
+
+            // Failed plugins warning section (if any)
+            if (!g_PluginMgr.FailedPlugins().empty()) {
+                int fy = GetFailedSectionTopY();
+                SelectObject(hdc, s_FontSmall);
+                SetTextColor(hdc, RGB(255, 105, 85));
+                RECT fHdr = { 10, fy, kOvW - 10, fy + 15 };
+                DrawTextW(hdc, ruUi ? L"⚠ Ошибки загрузки плагинов:" : L"⚠ Failed plugins:",
+                          -1, &fHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                fy += 16;
+                for (const auto& fp : g_PluginMgr.FailedPlugins()) {
+                    std::wstring lineW = L"• ";
+                    if (!fp.id.empty()) {
+                        for (char c : fp.id) lineW.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+                    } else {
+                        lineW += fp.relPath;
+                    }
+                    lineW += L": ";
+                    for (char c : fp.reason) lineW.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+                    SetTextColor(hdc, RGB(215, 120, 110));
+                    RECT fRow = { 12, fy, kOvW - 10, fy + kOvFailRowH };
+                    DrawTextW(hdc, lineW.c_str(), -1, &fRow, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    fy += kOvFailRowH;
+                }
+            }
+
+            // Reload button
+            const int reloadIdx = GetOvReloadBtnIdx();
+            const RECT rcBtnRel = GetReloadBtnRect();
+            SelectObject(hdc, s_Font);
+            const bool relSel = mainFocus && (s_Selected == reloadIdx);
+            HBRUSH btnBg = CreateSolidBrush(relSel ? RGB(64, 38, 16) : RGB(34, 42, 54));
+            FillRect(hdc, &rcBtnRel, btnBg);
             DeleteObject(btnBg);
-            HBRUSH btnBr = CreateSolidBrush(s_Selected == 9 ? RGB(255, 160, 50) : RGB(255, 113, 0));
-            FrameRect(hdc, &kRcBtnRel, btnBr);
+            HBRUSH btnBr = CreateSolidBrush(relSel ? RGB(255, 160, 50) : RGB(255, 113, 0));
+            FrameRect(hdc, &rcBtnRel, btnBr);
             DeleteObject(btnBr);
-            SetTextColor(hdc, s_Selected == 9 ? RGB(255, 220, 160) : RGB(240, 244, 248));
-            RECT btnTxt = kRcBtnRel;
+            SetTextColor(hdc, relSel ? RGB(255, 220, 160) : RGB(240, 244, 248));
+            RECT btnTxt = rcBtnRel;
             DrawTextW(hdc, ruUi ? L"Обновить JSON" : L"Reload JSON", -1, &btnTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             // Counters
             wchar_t cntBuf[64];
             swprintf_s(cntBuf, L"txt: %zu | raw: %zu", g_LocPatches.size(), g_RawPatches.size());
             SetTextColor(hdc, RGB(145, 155, 168));
-            RECT rcCnt = { 150, 274, kOvW - 10, 302 };
+            RECT rcCnt = { 150, rcBtnRel.top, kOvW - 10, rcBtnRel.bottom };
             DrawTextW(hdc, cntBuf, -1, &rcCnt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // Keyboard hint footer
             SelectObject(hdc, s_FontSmall);
             SetTextColor(hdc, RGB(130, 140, 152));
-            RECT rcHint = { 10, 310, kOvW - 10, 332 };
-            DrawTextW(hdc, ruUi ? L"↑↓ выбор   ←→/Enter настр.   Esc закрыть"
-                                : L"↑↓ select   ←→/Enter edit   Esc close",
+            RECT rcHint = { 10, rcBtnRel.bottom + 8, kOvW - 10, rcBtnRel.bottom + 30 };
+            DrawTextW(hdc, ruUi ? L"↑↓ выбор  ←→/Enter настр.  H хоткей  Esc закрыть"
+                                : L"↑↓ select  ←→/Enter edit  H hotkey  Esc close",
                       -1, &rcHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+            // ================================================================
+            // Side panel (Variant A): plugin options + Hotkey / Reload / Folder
+            // ================================================================
+            if (hasSide) {
+                const auto& sp = g_PluginMgr.Plugins()[static_cast<size_t>(g_SidePluginIdx)];
+                RECT vdiv = { kOvW, 1, kOvW + 1, rc.bottom - 1 };
+                HBRUSH vdivBr = CreateSolidBrush(RGB(80, 52, 24));
+                FillRect(hdc, &vdiv, vdivBr);
+                DeleteObject(vdivBr);
+
+                // Side panel header in title bar
+                SelectObject(hdc, s_FontBold);
+                SetTextColor(hdc, RGB(255, 185, 110));
+                const wchar_t* spName = ruUi ? sp.nameRu.c_str() : sp.nameEn.c_str();
+                wchar_t spHdr[96] = {};
+                swprintf_s(spHdr, L"%s v%hs", spName, sp.version.c_str());
+                RECT rcSpHdr = { kOvW + 10, 3, rc.right - 10, 23 };
+                DrawTextW(hdc, spHdr, -1, &rcSpHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                const int optCnt = sp.SafeOptionCount();
+                for (int oi = 0; oi < optCnt; ++oi) {
+                    EdPluginOption opt{};
+                    if (!sp.SafeGetOption(oi, &opt)) continue;
+                    const RECT rcS = GetSideRowRect(oi, optCnt);
+                    const bool sel = g_FocusSide && (g_SideSelected == oi);
+                    const wchar_t* oLbl = ruUi
+                        ? (opt.labelRu ? opt.labelRu : L"Option")
+                        : (opt.labelEn ? opt.labelEn : (opt.labelRu ? opt.labelRu : L"Option"));
+
+                    if (opt.type == ED_OPT_BOOL) {
+                        DrawCheckboxRow(hdc, s_Font, rcS, opt.boolValue, opt.dimmed, sel, oLbl);
+                    } else if (opt.type == ED_OPT_CHOICE) {
+                        if (sel) {
+                            RECT hi = { rcS.left - 4, rcS.top, rcS.right + 4, rcS.bottom };
+                            HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+                            FillRect(hdc, &hi, hiBg);
+                            DeleteObject(hiBg);
+                            RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+                            HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+                            FillRect(hdc, &bar, barBr);
+                            DeleteObject(barBr);
+                        }
+                        SelectObject(hdc, s_Font);
+                        SetTextColor(hdc, opt.dimmed ? RGB(120, 126, 136) : (sel ? RGB(255, 200, 130) : RGB(226, 232, 240)));
+                        RECT rL = { rcS.left + 4, rcS.top, rcS.right - 88, rcS.bottom };
+                        DrawTextW(hdc, oLbl, -1, &rL, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        const wchar_t* vStr = ruUi
+                            ? (opt.valueRu ? opt.valueRu : L"-")
+                            : (opt.valueEn ? opt.valueEn : (opt.valueRu ? opt.valueRu : L"-"));
+                        wchar_t vFmt[64] = {};
+                        swprintf_s(vFmt, L"‹ %s ›", vStr);
+                        SetTextColor(hdc, opt.dimmed ? RGB(120, 126, 136) : RGB(255, 150, 50));
+                        RECT rV = { rcS.right - 88, rcS.top, rcS.right, rcS.bottom };
+                        DrawTextW(hdc, vFmt, -1, &rV, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    } else if (opt.type == ED_OPT_TEXT) {
+                        if (sel) {
+                            RECT hi = { rcS.left - 4, rcS.top, rcS.right + 4, rcS.bottom };
+                            HBRUSH hiBg = CreateSolidBrush(RGB(46, 28, 12));
+                            FillRect(hdc, &hi, hiBg);
+                            DeleteObject(hiBg);
+                            RECT bar = { hi.left, hi.top, hi.left + 3, hi.bottom };
+                            HBRUSH barBr = CreateSolidBrush(RGB(255, 113, 0));
+                            FillRect(hdc, &bar, barBr);
+                            DeleteObject(barBr);
+                        }
+                        SelectObject(hdc, s_Font);
+                        SetTextColor(hdc, opt.dimmed ? RGB(120, 126, 136) : (sel ? RGB(255, 200, 130) : RGB(210, 218, 226)));
+                        RECT rL = { rcS.left + 4, rcS.top, rcS.left + 108, rcS.bottom };
+                        DrawTextW(hdc, oLbl, -1, &rL, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        const wchar_t* vStr = ruUi
+                            ? (opt.valueRu && opt.valueRu[0] ? opt.valueRu : L"(авто)")
+                            : (opt.valueEn && opt.valueEn[0] ? opt.valueEn : (opt.valueRu && opt.valueRu[0] ? opt.valueRu : L"(auto)"));
+                        SetTextColor(hdc, opt.dimmed ? RGB(110, 116, 126) : RGB(145, 195, 235));
+                        RECT rV = { rcS.left + 112, rcS.top, rcS.right, rcS.bottom };
+                        DrawTextW(hdc, vStr, -1, &rV, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    } else {
+                        // ED_OPT_ACTION button
+                        SelectObject(hdc, s_Font);
+                        HBRUSH aBg = CreateSolidBrush(sel ? RGB(64, 38, 16) : RGB(28, 34, 44));
+                        FillRect(hdc, &rcS, aBg);
+                        DeleteObject(aBg);
+                        HBRUSH aBr = CreateSolidBrush(sel ? RGB(255, 160, 50) : RGB(90, 68, 46));
+                        FrameRect(hdc, &rcS, aBr);
+                        DeleteObject(aBr);
+                        SetTextColor(hdc, opt.dimmed ? RGB(120, 126, 136) : (sel ? RGB(255, 220, 160) : RGB(230, 236, 242)));
+                        RECT rA = rcS;
+                        DrawTextW(hdc, oLbl, -1, &rA, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    }
+                }
+
+                // Divider above built-in plugin actions
+                if (optCnt > 0) {
+                    const RECT rcAct0 = GetSideRowRect(optCnt, optCnt);
+                    RECT sdiv = { kOvW + 10, rcAct0.top - 5, rc.right - 10, rcAct0.top - 4 };
+                    HBRUSH sdivBr = CreateSolidBrush(RGB(56, 44, 32));
+                    FillRect(hdc, &sdiv, sdivBr);
+                    DeleteObject(sdivBr);
+                }
+
+                // Built-in side panel actions: [Hotkey], [Reload], [Open folder]
+                wchar_t hkActLbl[80] = {};
+                if (g_CaptureHotkeyPluginIdx == g_SidePluginIdx) {
+                    wcscpy_s(hkActLbl, ruUi ? L"Нажмите клавишу (Esc=сброс)..." : L"Press key (Esc=clear)...");
+                } else {
+                    auto hkIt = g_PluginHotkeys.find(sp.id);
+                    if (hkIt != g_PluginHotkeys.end() && hkIt->second >= 8) {
+                        wchar_t kn[24] = {};
+                        FormatHotkeyName(hkIt->second, kn);
+                        swprintf_s(hkActLbl, ruUi ? L"Хоткей: [%s]" : L"Hotkey: [%s]", kn);
+                    } else {
+                        wcscpy_s(hkActLbl, ruUi ? L"Хоткей: [нет]" : L"Hotkey: [none]");
+                    }
+                }
+                const wchar_t* builtInLabels[3] = {
+                    hkActLbl,
+                    ruUi ? L"↻ Перезагрузить DLL [R]" : L"↻ Reload DLL [R]",
+                    ruUi ? L"📁 Открыть папку [O]"   : L"📁 Open folder [O]",
+                };
+                for (int bi = 0; bi < 3; ++bi) {
+                    const int si = optCnt + bi;
+                    const RECT rcB = GetSideRowRect(si, optCnt);
+                    const bool sel = g_FocusSide && (g_SideSelected == si);
+                    SelectObject(hdc, s_Font);
+                    HBRUSH bBg = CreateSolidBrush(sel ? RGB(64, 38, 16) : RGB(26, 32, 42));
+                    FillRect(hdc, &rcB, bBg);
+                    DeleteObject(bBg);
+                    HBRUSH bBr = CreateSolidBrush(sel ? RGB(255, 160, 50) : RGB(75, 58, 40));
+                    FrameRect(hdc, &rcB, bBr);
+                    DeleteObject(bBr);
+                    SetTextColor(hdc, sel ? RGB(255, 220, 160) : RGB(215, 224, 234));
+                    RECT rT = rcB;
+                    DrawTextW(hdc, builtInLabels[bi], -1, &rT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+            }
+
+            if (cw > 0 && ch > 0) {
+                BitBlt(screenDc, 0, 0, cw, ch, hdc, 0, 0, SRCCOPY);
+            }
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
+            if (g_ToastHwnd) {
+                DestroyWindow(g_ToastHwnd);
+                g_ToastHwnd = nullptr;
+            }
             if (s_Font) DeleteObject(s_Font);
             if (s_FontBold) DeleteObject(s_FontBold);
             if (s_FontSmall) DeleteObject(s_FontSmall);
@@ -2775,6 +3446,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static DWORD WINAPI OverlayThreadProc(LPVOID) {
     Sleep(2500); // Wait for EliteDangerous64.exe main window to initialize
     RefreshAvailableFiles();
+    DiscoverAndLoadPluginsOnce();
     ClampOverlayToMonitor(nullptr);
 
     WNDCLASSEXW wc{};
@@ -2785,12 +3457,27 @@ static DWORD WINAPI OverlayThreadProc(LPVOID) {
     wc.lpszClassName = L"EDRuFixOverlayClass";
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW twc{};
+    twc.cbSize        = sizeof(twc);
+    twc.lpfnWndProc   = ToastWndProc;
+    twc.hInstance     = g_SelfModule;
+    twc.lpszClassName = L"EDRuFixToastClass";
+    RegisterClassExW(&twc);
+
+    g_ToastHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        twc.lpszClassName, L"", WS_POPUP,
+        0, 0, 290, 32, nullptr, nullptr, g_SelfModule, nullptr);
+    if (g_ToastHwnd) {
+        SetLayeredWindowAttributes(g_ToastHwnd, 0, 230, LWA_ALPHA);
+    }
+
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         wc.lpszClassName,
         L"ED RU FIX",
         WS_POPUP,
-        g_OverlayX, g_OverlayY, kOvW, kOvH,
+        g_OverlayX, g_OverlayY, GetOverlayWidth(), GetOverlayHeight(),
         nullptr, nullptr, g_SelfModule, nullptr);
     if (!hwnd) return 0;
 
@@ -2920,10 +3607,9 @@ static void InstallHooks() {
     AddVectoredExceptionHandler(1, CrashVehHandler);
 
     HMODULE exeMod = GetModuleHandleW(nullptr);
-    char exeVer[64] = {};
-    GetExeFileVersionString(exeMod, exeVer);
+    GetExeFileVersionString(exeMod, g_ExeVersionStr);
     LogMsg("[init] ED RU FIX v%s (git=%s, built=%s %s) | target=%s | exe=%s",
-           ED_FIX_VER_STR, ED_FIX_GIT_HASH, __DATE__, __TIME__, ED_FIX_GAME_VER, exeVer);
+           ED_FIX_VER_STR, ED_FIX_GIT_HASH, __DATE__, __TIME__, ED_FIX_GAME_VER, g_ExeVersionStr);
     LogColocatedProxyDlls();
 
     g_TrackedEntries.reserve(4096);
@@ -3163,6 +3849,46 @@ static void InstallHooks() {
                 }
             }
         }
+
+        // 8. Hook GetKeyNamesForLayout (0x1405cae20) for layout-independent EN keybind hints
+        {
+            static const int16_t kKeyNamesPat[] = {
+                0x40, 0x55, 0x53, 0x56, 0x57,
+                0x48, 0x8D, 0xAC, 0x24, 0x58, 0xFE, 0xFF, 0xFF,
+                0x48, 0x81, 0xEC, 0xA8, 0x02, 0x00, 0x00,
+                0x48, 0x8B, 0x05, -1, -1, -1, -1,
+                0x48, 0x33, 0xC4
+            };
+            if (uint8_t* addr = FindPattern(ts, kKeyNamesPat, sizeof(kKeyNamesPat) / sizeof(kKeyNamesPat[0]))) {
+                if (g_KeyNamesDetour.Install(addr, reinterpret_cast<void*>(&Hook_GetKeyNamesForLayout), 20)) {
+                    g_OrigGetKeyNamesForLayout = reinterpret_cast<GetKeyNamesForLayoutFn>(g_KeyNamesDetour.trampoline);
+                    ++hooksOk;
+                    LogMsg("[keyhints] GetKeyNamesForLayout hook installed at %p", addr);
+                }
+            }
+        }
+
+        // 9. Hook GFx::Text::DocView::ParseHtml (0x14033df60) for static SWF DefineEditText HTML (e.g. "RIGS")
+        {
+            static const int16_t kParseHtmlPat[] = {
+                0x48, 0x89, 0x5C, 0x24, 0x08,
+                0x48, 0x89, 0x6C, 0x24, 0x10,
+                0x48, 0x89, 0x74, 0x24, 0x18,
+                0x48, 0x89, 0x7C, 0x24, 0x20,
+                0x41, 0x56, 0x48, 0x83, 0xEC, 0x50,
+                0x4C, 0x8B, 0xF1, 0x48, 0x8B, 0xFA,
+                0x48, 0x8B, 0x0D, -1, -1, -1, -1,
+                0x4A, 0x8D, 0x14, 0x45, 0x02, 0x00, 0x00, 0x00,
+                0x49, 0x8B, 0xD8
+            };
+            if (uint8_t* addr = FindPattern(ts, kParseHtmlPat, sizeof(kParseHtmlPat) / sizeof(kParseHtmlPat[0]))) {
+                if (g_ParseHtmlDetour.Install(addr, reinterpret_cast<void*>(&Hook_ParseHtml), 20)) {
+                    g_OrigParseHtml = reinterpret_cast<ParseHtmlFn>(g_ParseHtmlDetour.trampoline);
+                    ++hooksOk;
+                    LogMsg("[raw] DocView::ParseHtml hook installed at %p", addr);
+                }
+            }
+        }
     }
 
     InterlockedExchange(&g_HooksInstalled, hooksOk);
@@ -3263,6 +3989,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         // threads and reclaims memory, so avoid PostMessageW / VirtualProtect here.
         if (lpvReserved != nullptr) return TRUE;
 
+        g_PluginMgr.ShutdownAll();
         if (g_OverlayHwnd) PostMessageW(g_OverlayHwnd, WM_CLOSE, 0, 0);
         if (g_OverlayThread) {
             WaitForSingleObject(g_OverlayThread, 1000);
@@ -3280,6 +4007,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_UiPanelInitDetour.Restore();
         g_UiPanelPostInitDetour.Restore();
         g_EngFieldDetour.Restore();
+        g_KeyNamesDetour.Restore();
+        g_ParseHtmlDetour.Restore();
     }
     return TRUE;
 }

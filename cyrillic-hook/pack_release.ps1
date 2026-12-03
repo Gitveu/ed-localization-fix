@@ -1,7 +1,7 @@
 param(
     [switch]$Deploy,
     [switch]$Zip,
-    [string]$GameDir = "D:\Progs\Steam\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64",
+    [string]$GameDir = "",
     [string]$OutZip  = ""
 )
 
@@ -43,8 +43,22 @@ foreach ($f in $optionalFiles) {
 }
 
 if ($Deploy) {
-    if (-not (Test-Path $GameDir)) {
-        throw "Game directory not found: $GameDir"
+    if ([string]::IsNullOrWhiteSpace($GameDir)) {
+        $GameDir = $env:ED_GAME_DIR
+    }
+    if ([string]::IsNullOrWhiteSpace($GameDir)) {
+        $steamPath = (Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -ErrorAction SilentlyContinue).SteamPath
+        if ($steamPath) {
+            $cand = Join-Path ($steamPath -replace '/', '\') "steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64"
+            if (Test-Path $cand) { $GameDir = $cand }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($GameDir)) {
+        $cand = Join-Path ${env:ProgramFiles(x86)} "Steam\steamapps\common\Elite Dangerous\Products\elite-dangerous-odyssey-64"
+        if (Test-Path $cand) { $GameDir = $cand }
+    }
+    if ([string]::IsNullOrWhiteSpace($GameDir) -or -not (Test-Path $GameDir)) {
+        throw "Game directory not found. Pass -GameDir <path> or set ED_GAME_DIR."
     }
     foreach ($p in $filesToShip) {
         $name = Split-Path -Leaf $p

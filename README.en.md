@@ -25,11 +25,13 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
 
 - **Fonts and Cyrillic rendering:** fixes missing-glyph squares across UI screens, the `Ь → Й` glyph bug in `Euro Caps`, and missing `Ь` / `Ъ` glyphs plus kerning on Odyssey 3D terminals (`TextMesh`).
 - **Optional EN-style font pack (`ed_custom_fonts.gfx`):** preserves the original English fonts (`Euro Caps`, `Telegrama Render`, `Sintony`) with added Cyrillic glyphs (off by default, toggleable in the overlay).
-- **Text fixes:** 80 localization key overrides (`ed_loc_patch.json`, including Frontier Issue #84640) and 87 hardcoded 3D signs and server strings (`ed_raw_patch.json`).
+- **Text fixes:** 97 localization key overrides (`ed_loc_patch.json`, including Frontier Issue #84640) and 87 hardcoded 3D signs, static SWF HTML headers (`DocView::ParseHtml`), and server strings (`ed_raw_patch.json`).
 - **Live `RU ↔ EN` UI switching:** works in both directions via `ed_loc_en.bin` and `ed_loc_ru.bin` (takes effect after relogging to the Main Menu, no launcher restart required).
+- **EN-only keybind hints:** `EN-only keybind hints` (`en_key_hints=1` in `ed_loc_config.ini`, enabled by default) forces English keycap labels in HUD and controls prompts regardless of the active Windows keyboard layout without affecting chat input.
 - **High-FOV UI clipping fix:** compensates curved panel edge depth without altering world FOV.
 - **Engineer Bill Turner (Alioth) fix:** restores distance calculation and Galaxy Map links in Russian localization.
-- **Built-in overlay (`F6`):** live toggles for all options, auto-detect and switcher for overlay language (`Auto / RU / EN`).
+- **Built-in overlay (`F6`):** live toggles for all options, auto-detect and switcher for overlay language (`Auto / RU / EN`), and plugin toggles.
+- **Modular plugin system (C-ABI v2 / unified SDK):** `DINPUT8.dll` automatically discovers standalone plugins in `plugins\<plugin_folder>\*.dll` (or `plugins\*.dll`) and exposes their toggles in the `F6` overlay. Each plugin stores its config next to its DLL, so uninstalling is as simple as deleting its folder, and renaming the folder to `<folder>.disabled` prevents it from being loaded at all. Plugins use the single-header SDK (`cyrillic-hook/ed_plugin_sdk.h`); see [docs/PLUGINS.md](docs/PLUGINS.md) and [`plugin-template/`](plugin-template/).
 
 ### Font comparison
 
@@ -62,6 +64,7 @@ Place the files inside `Products\elite-dangerous-odyssey-64\` next to `EliteDang
 | `ed_custom_fonts.gfx` | Optional | EN-style font pack with full Cyrillic glyphs |
 | `ed_loc_en.bin` | Optional | English UI pack for live `RU → EN` switching on an RU client |
 | `ed_loc_ru.bin` | Optional | Russian UI pack for live `EN → RU` switching on an EN client |
+| `plugins\<folder>\*.dll` | Optional | C-ABI v2 plugins in isolated per-plugin folders (or `plugins\*.dll`, see [docs/PLUGINS.md](docs/PLUGINS.md)) |
 
 Compatible with local `d3d11.dll` (EDHM UI, etc.) and `xinput9_1_0.dll` (EDBF / Elite Dangerous Blackhole Fix, etc.): `DINPUT8.dll` avoids filename collisions and chains `D3D11CreateDevice` via the game's IAT on top of already-loaded wrappers.
 
@@ -87,7 +90,7 @@ Compatible with local `d3d11.dll` (EDHM UI, etc.) and `xinput9_1_0.dll` (EDBF / 
 
 - On every launch the previous log is rotated to `ed_cyrillic_font.prev.log` and the current session writes to `ed_cyrillic_font.log` (512 KB cap per session; `[CRASH]` dumps always bypass the cap).
 - The `ed_cyrillic_font.log` header records the mod version, git commit hash, `EliteDangerous64.exe` version, and co-located proxy DLLs (`[init] Co-located proxy DLLs: d3d11.dll`, etc.) to diagnose conflicts with EDHM UI / ReShade.
-- The overlay always displays the hook counter (`Hooks: 13/13`). If a game patch breaks any AOB pattern, a red warning `⚠ Hooks: X/13 (update mod!)` appears in the status bar.
+- The overlay always displays the hook counter (`Hooks: 15/15`). If a game patch breaks any AOB pattern, a red warning `⚠ Hooks: X/15 (update mod!)` appears in the status bar.
 - To capture untranslated raw/3D strings, set `debug_dump=1` in `ed_loc_config.ini`: unique unpatched ASCII strings from `TextField` and `TextMesh` will be written to `ed_raw_dump.log`.
 - Before committing JSON patch edits, run `python cyrillic-hook\validate_patches.py` to check syntax, duplicates, and buffer size limits.
 
@@ -98,6 +101,7 @@ Requires Visual Studio (MSVC x64) and Python 3 (for `.bin` packing and JSON vali
 ```cmd
 cd cyrillic-hook
 build.bat
+run_tests.bat
 ```
 
 To package a clean release archive or deploy all runtime files to the game folder:
@@ -106,4 +110,4 @@ To package a clean release archive or deploy all runtime files to the game folde
 powershell -ExecutionPolicy Bypass -File cyrillic-hook\pack_release.ps1 -Deploy -Zip
 ```
 
-Detailed reverse-engineering notes on file formats, addresses, and hooks are in [agent.en.md](agent.en.md).
+Detailed reverse-engineering notes on file formats, addresses, and hooks are in [agent.en.md](agent.en.md); the plugin development guide is in [docs/PLUGINS.md](docs/PLUGINS.md).

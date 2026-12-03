@@ -105,11 +105,13 @@
 - `extracted/` — извлечённые словари локализации (`ключ → UTF-8 текст`):
   - `extracted/english_uk.json` (179 164 строки)
   - `extracted/russian_ru.json` (178 945 строк)
-- `cyrillic-hook/` — исходники и ассеты прокси-DLL `DINPUT8.dll` (`dinput8.cpp`, `dinput8.def`, `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
+- `cyrillic-hook/` — исходники и ассеты прокси-DLL `DINPUT8.dll` (`dinput8.cpp`, `dinput8.def`, `ed_loc_core.h`, `ed_plugin_api.h`, `ed_plugin_loader.h`, `ed_plugin_sdk.h`, `ed_hook_util.h`, `version.h`/`version.rc`), unit-тесты (`test_loc_core.cpp`, `test_plugin_loader.cpp`, `run_tests.bat`), скрипты сборки/упаковки (`build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`) и рантайм-ассеты (`ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
+- `plugin-template/` — стартовый шаблон для сторонних плагинов (`ed_plugin_example.cpp`, `build_plugin.bat`) на едином заголовке `ed_plugin_sdk.h`.
+- `docs/PLUGINS.md` — руководство разработчика плагинов (SDK `edsdk::`, жизненный цикл, C-ABI v2).
 - Локальные (не коммитятся, в `.gitignore`):
   - `ovl/` — расшифрованные `FRES` OVL-архивы (`global.ovl`, `english_uk.ovl`, `russian_ru.ovl`, и др.)
   - `fonts/` — извлечённые `fonts_roman.*` / `fonts_cyrillic.*` (`.gfx`, `.swf`)
-  - `tools/`, `dist/`, `terminal.rdc` — портативный RenderDoc, захваченный кадр 3D-терминала и локальные релизные архивы
+  - `tools/`, `terminal.rdc` — Python-скрипты реверса, архив RenderDoc и захваченный кадр 3D-терминала
 
 ---
 
@@ -201,10 +203,10 @@ struct ScaleformLanguageData {
 6. **3D `TextMesh` (`d3d11.dll!D3D11CreateDevice` IAT → `ID3D11Device::CreateTexture2D` vtbl[5] + таблицы `0x145f9d2e0` / `0x145f9d3e0`)** — добавляет нативный глиф `Ь` в 3D-атласы `Euro Caps` (`1024×2048 BC4_UNORM`) и маппинг `Ь`/`ь` → `0xCB` → ячейка `85`.
 
 ### Установка и удаление
-- **Установка:** скопировать `cyrillic-hook/XINPUT9_1_0.dll`, `cyrillic-hook/ed_loc_patch.json` и `cyrillic-hook/ed_raw_patch.json` (и при желании `ed_loc_base.bin`) в папку `elite-dangerous-odyssey-64/` рядом с `EliteDangerous64.exe`.
-- **Совместимость с локальным `d3d11.dll`:** полная — `XINPUT9_1_0.dll` не линкуется с `d3d11.dll`, перехватывает `D3D11CreateDevice` через IAT `EliteDangerous64.exe` и встаёт в цепочку `vtbl[5]` поверх уже созданного обёрткой девайса.
-- **Лог:** `ed_cyrillic_font.log` рядом с `XINPUT9_1_0.dll`.
-- **Удаление:** удалить `XINPUT9_1_0.dll`, `ed_loc_*.json`/`.bin`, `ed_raw_patch.json` и `ed_cyrillic_font.log` из папки игры.
+- **Установка:** скопировать `cyrillic-hook/DINPUT8.dll`, `cyrillic-hook/ed_loc_patch.json` и `cyrillic-hook/ed_raw_patch.json` (и при желании `ed_loc_base.bin`) в папку `elite-dangerous-odyssey-64/` рядом с `EliteDangerous64.exe`.
+- **Совместимость с локальным `d3d11.dll`:** полная — `DINPUT8.dll` не линкуется с `d3d11.dll`, перехватывает `D3D11CreateDevice` через IAT `EliteDangerous64.exe` и встаёт в цепочку `vtbl[5]` поверх уже созданного обёрткой девайса.
+- **Лог:** `ed_cyrillic_font.log` рядом с `DINPUT8.dll`.
+- **Удаление:** удалить `DINPUT8.dll`, `ed_loc_*.json`/`.bin`, `ed_raw_patch.json` и `ed_cyrillic_font.log` из папки игры.
 
 ---
 
@@ -241,7 +243,7 @@ struct ScaleformLanguageData {
 2. **Причина квадратов на отдельных экранах (`#01, #02, #06, #09–#16, #19, #21, #26, #29, #33`):**
    - В `russian_ru.ovl` в таблице `FontMap` (7 записей) забыт **`Sintony Bold`** (присутствует в `global.ovl`) и не перехватываются локальные `DefineFont3`, зашитые прямо внутрь отдельных SWF-модулей UI (Station Services, Shipyard, Powerplay, Construction, On-foot Inventory, Tech Broker, Mining Rigs).
 
-### Решение (хук #3 в `XINPUT9_1_0.dll`)
+### Решение (хук #3 в `DINPUT8.dll`)
 - В `g_CyrillicFontMaps` добавлен `"Sintony Bold" → "Hypatia Sans Pro"`.
 - Добавлен хук на **`GFx::FontManager::CreateFontHandle`** (`0x1402ABCF0`, уникальная AOB-сигнатура в `.text`, 15-байтный пролог):
   - Любое обращение UI-экрана к текстовому шрифту (кроме иконочных/символьных шрифтов с `icon`/`symbol`/`glyph`/`wingding`/`webding`/`dingbat`/`button` в имени) перенаправляется на **`"Hypatia Sans Pro"`** ДО проверки локальных `DefineFont3` внутри SWF.
@@ -253,7 +255,7 @@ struct ScaleformLanguageData {
 ## 11. Перехват сырых/серверных строк (`ed_raw_patch.json` + хук `TextField::textSet` / `htmlTextSet`)
 
 Для строк, приходящих напрямую с сервера без ключа локализации (например, `"Mysterious Stranger"` в Inbox и `"Stronghold Carrier"` в Navigation):
-- При наличии файла **`ed_raw_patch.json`** рядом с `XINPUT9_1_0.dll` автоматически находятся AS3-сеттеры `TextField::textSet` (`0x1404A5B20`) и `TextField::htmlTextSet` (`0x1404A6A00`) через таблицу свойств `TextField` в `.rdata` (`0x144E193C0`, без жёстких RVA).
+- При наличии файла **`ed_raw_patch.json`** рядом с `DINPUT8.dll` автоматически находятся AS3-сеттеры `TextField::textSet` (`0x1404A5B20`) и `TextField::htmlTextSet` (`0x1404A6A00`) через таблицу свойств `TextField` в `.rdata` (`0x144E193C0`, без жёстких RVA).
 - При точном совпадении UTF-8 строки (`ASStringNode`) подставляется временный стек-объект `AS3Value` / `ASStringNode` (`RefCount = 0x40000000`) с переведённой строкой из `ed_raw_patch.json`.
 - По умолчанию в `ed_raw_patch.json` добавлены:
   - `"Mysterious Stranger"` → `"Таинственный Незнакомец"` (#22)
@@ -280,7 +282,7 @@ struct ScaleformLanguageData {
   - Так как глифы выровнены по правому краю, кернинг компенсирует левый пустой отступ (`leftPad = minX`).
   - В стоковом ресурсе **отсутствует буква `П`** (отступ перед ней был `0.00` вместо `-0.17` → дыра `У ПРАВЛЕНИЕ`), а узкой букве **`Б`** (`leftPad = 70` px) задано `-0.10` вместо `-0.24` (→ дыра `КОРА БЛЕМ`).
 
-### Реализация фикса в `XINPUT9_1_0.dll`
+### Реализация фикса в `DINPUT8.dll`
 1. **Таблицы `TextMesh` (`PatchTextMeshTablesOnce`, вызывается лениво после CRT-инициализации EXE):**
    - Адреса `0x145f9d2e0` и `0x145f9d3e0` находятся по уникальным AOB с RIP-смещениями.
    - Записывается `charToCell[0xCB] = 85` и дописываются 2 записи в `utf8ToByte` (`0xD0AC → 0xCB`, `0xD18C → 0xCB`, счётчик `74 → 76`).
@@ -360,18 +362,50 @@ struct ScaleformLanguageData {
 ## 17. Версионирование, диагностика, сопровождение и прочие фиксы
 
 - **Единая версия (`cyrillic-hook/version.h` + `version.rc`):**
-  - Встраивается в PE `VS_VERSION_INFO` (`XINPUT9_1_0.dll`), заголовок оверлея (`ED RU FIX v1.0.0`), шапку `ed_cyrillic_font.log` (вместе с git-хешем из `build.bat` и версией `EliteDangerous64.exe` из `RT_VERSION`), `config_version=1` в `ed_loc_config.ini` и имя архива `pack_release.ps1` (`ed-ru-fix-v<ver>-ed<game>.zip`).
+  - Встраивается в PE `VS_VERSION_INFO` (`DINPUT8.dll`), заголовок оверлея (`ED RU FIX v1.2.0`), шапку `ed_cyrillic_font.log` (вместе с git-хешем из `build.bat` и версией `EliteDangerous64.exe` из `RT_VERSION`), `config_version=1` в `ed_loc_config.ini` и имя архива `pack_release.ps1` (`ed-ru-fix-v<ver>-ed<game>.zip`).
 - **Диагностика и логи (`ed_cyrillic_font.log` / `ed_cyrillic_font.prev.log`):**
   - Ротация на старте (`RotateLogFile()`), потокобезопасность (`g_LogLock` / `SRWLOCK`), лимит `512 КБ` за сессию (с пропуском `[CRASH]` сверх лимита).
   - В шапке лога фиксируются соседние прокси-DLL (`LogColocatedProxyDlls()`: `d3d11.dll`, `dxgi.dll`, `d3d10.dll`, `d3d9.dll`, `version.dll`, `winmm.dll`, `opengl32.dll`, `dinput8.dll`, `ReShade64.dll` → `[init] Co-located proxy DLLs: ...`).
-  - Счётчик установленных хуков (`13/13`) всегда отображается в оверлее и в логе; при неполном совпадении AOB выводится красное предупреждение `⚠ Хуки: X/13 (нужно обновление!)`.
+  - Счётчик установленных хуков (`15/15`) всегда отображается в оверлее и в логе; при неполном совпадении AOB выводится красное предупреждение `⚠ Хуки: X/15 (нужно обновление!)`.
   - Режим отлова непереведённых сырых строк (`debug_dump=1` в `ed_loc_config.ini`): уникальные непатченные ASCII-строки из `Hook_TextMeshEncode` и `TextField::textSet`/`htmlTextSet` дампируются в `ed_raw_dump.log`.
 - **Оверлей (`F6`) и жизненный цикл DLL:**
   - Автодетект и выбор языка оверлея (`overlay_lang=0|1|2`, `Auto / RU / EN`), человекочитаемые имена хоткеев (`MapVirtualKeyW` + `GetKeyNameTextW`), возврат позиции в рабочую область монитора (`ClampOverlayToMonitor()`), безопасный `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
 - **Валидация патчей (`cyrillic-hook/validate_patches.py`) и CI (`.github/workflows/`):**
   - `validate_patches.py` проверяет `ed_loc_patch.json` и `ed_raw_patch.json` на UTF-8 без BOM, дубликаты ключей, невидимые символы и лимиты буферов.
-  - `build-hook.yml` собирает `XINPUT9_1_0.dll` на `windows-latest` только при изменениях в `cyrillic-hook/**`; `release.yml` публикует готовый архив по тегам `v*`.
+  - `build-hook.yml` собирает `DINPUT8.dll` и прогоняет `run_tests.bat` на `windows-latest` при изменениях в `cyrillic-hook/**`; `release.yml` публикует готовый архив по тегам `v*`.
 - **Фикс инженера Bill Turner (`Hook_LookupEngineerField` `0x140E799A0`, AOB):** исправляет серверную подстановку локализованного названия родной системы (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) и логирует любые другие не-ASCII `Homeworld`.
+- **Подсказки клавиш только EN (`Hook_GetKeyNamesForLayout` `0x1405CAE20`, AOB):** при `en_key_hints=1` подменяет `layoutId = 0x0409` (EN-US QWERTY) для таблицы отображаемых имён клавиш (не затрагивая ввод текста в чате).
+- **Статический HTML внутри SWF (`Hook_ParseHtml` `0x14033DF60`, AOB):** переводит односегментные `DefineEditText` HTML-строки (например, `RIGS` в `humanoid_hud`) через `ed_raw_patch.json` (`ExtractSingleHtmlTextSpan`).
 - **3D `TextMesh` нативная `Ъ`:** расширены таблицы (`74 → 78`, `0xCC → ячейка 86`), кернинг (`248 → 251`, `Ъ: -0.17f`) и синтез глифа `Ъ` из `Ь` + верхняя перекладина в `Hook_CreateTexture2D` с 2×2 box-фильтрацией mip-уровней `1..5`.
-- **`ed_loc_patch.json` (80 ключей):** Issue #84640, недостающие субтитры костюма Odyssey (`v01_suitfeedback_*`), `commonui_high/medium/low/depleted/buyarx/purchase/search`, унификация `Флотоносец`, восстановление `Lynx Highliner`, фикс дубля `location_system_name` (`"$#name;"`), единицы дистанции в `$TitleFont` (`св.с`, `ксв.с`, `а.е.`, `св.л.`, `ксв.л.`), `Чат голосового канала`, `Сверн.` и сокращение длинных модулей `Mk II`.
-- **Crash-логгер (`CrashVehHandler`):** `AddVectoredExceptionHandler` в `XINPUT9_1_0.dll` логирует фатальные исключения (`0xC0000005` и др.) с `module+RVA`, регистрами и 16 фреймами `CaptureStackBackTrace` в `ed_cyrillic_font.log`.
+- **`ed_loc_patch.json` (97 ключей):** Issue #84640, недостающие субтитры костюма Odyssey (`v01_suitfeedback_*`), `commonui_high/medium/low/depleted/buyarx/purchase/search`, унификация `Флотоносец`, восстановление `Lynx Highliner`, фикс дубля `location_system_name` (`"$#name;"`), единицы дистанции в `$TitleFont` (`св.с`, `ксв.с`, `а.е.`, `св.л.`, `ксв.л.`), `Чат голосового канала`, `Сверн.`, сокращение длинных модулей `Mk II`, фиксы панели 3 ТРП (`Вызвать`/`Отменить вызов`, `Отм. стык.`, `Буровая`), банка эскадрильи и предупреждений операций.
+- **Crash-логгер (`CrashVehHandler`):** `AddVectoredExceptionHandler` в `DINPUT8.dll` логирует фатальные исключения (`0xC0000005` и др.) с `module+RVA`, регистрами и 16 фреймами `CaptureStackBackTrace` в `ed_cyrillic_font.log`.
+
+---
+
+## 18. Модульная система плагинов (C-ABI v2 / `ed_plugin_sdk.h`)
+
+В `DINPUT8.dll` встроен динамический загрузчик плагинов, единый SDK `ed_plugin_sdk.h`, стартовый шаблон `plugin-template/` и тестируемые заголовки ядра и загрузчика:
+
+| Компонент | Файлы | Назначение |
+| :--- | :--- | :--- |
+| Ядро + загрузчик | `DINPUT8.dll` (`dinput8.cpp`, `ed_loc_core.h`, `ed_plugin_loader.h`, `ed_plugin_api.h`) | Шрифты, локализация (`:txt`/raw/3D), FOV, оверлей `F6`, автообнаружение и жизненный цикл плагинов |
+| Единый SDK плагинов | `ed_plugin_sdk.h`, `ed_hook_util.h`, `ed_plugin_api.h`, `plugin-template/`, `docs/PLUGINS.md` | Один заголовок `#include "ed_plugin_sdk.h"`, `edsdk::Context` / `Runtime()`, `DetourN`, `VTableHook`, макрос `ED_DEFINE_PLUGIN` |
+
+### Менеджер плагинов и единый SDK (`ed_plugin_api.h` + `ed_plugin_loader.h` + `ed_plugin_sdk.h`)
+- **Контракт C-ABI v2 (`ED_PLUGIN_API_VERSION = 2`):**
+  - Обязательные экспорты: `EdPlugin_QueryInfo(EdPluginInfo*)`, `EdPlugin_Init(const EdPluginHostApi*, bool)`, `EdPlugin_Shutdown()`, `EdPlugin_SetEnabled(bool)`.
+  - Опциональные экспорты диагностики: `EdPlugin_GetHooksInstalled()`, `EdPlugin_GetHooksTotal()`.
+  - `EdPluginHostApi` передаёт плагинам колбэки `LogLine`, `IsOverlayRussian` и `IsOverlayOpen`.
+- **Единый шаблон `ed_plugin_sdk.h` (`namespace edsdk`):**
+  - Подключение одного заголовка `#include "ed_plugin_sdk.h"` реэкспортирует `ed_hook_util.h` (`FindPattern` с перегрузкой для массива, `ResolveRel32Call`, `ResolveRipRel`, `DetourN`, `PatchVTableSlot`, `VTableHook`, Win32/GDI-хелперы).
+  - `edsdk::PluginDescriptor` задаёт метаданные (`id`, `nameRu`, `nameEn`, `version`, `defaultEnabled`, `hooksTotal`).
+  - `edsdk::Context` / `edsdk::Runtime()` (constant-initialized, безопасен в `DllMain`) предоставляет лог с автопрефиксом `[<id>] `, атомарный `IsEnabled()`, `IsOverlayOpen()`, `IsOverlayRussian()`, `GameTextSection()`, счётчик хуков (`AddInstalledHook()` / `SetHooksInstalled()`), и INI-хелперы (`ReadIniInt`, `WriteIniInt`, `ReadIniString`, `WriteIniString` с автопутём `ed_<id>.ini`).
+  - Макрос `ED_DEFINE_PLUGIN(desc, onInit, onShutdown, onEnabledChanged)` генерирует `DllMain` и все 6 экспортов C-ABI v2 (`EdPlugin_GetHooksTotal()` возвращает `desc.hooksTotal` напрямую, корректно работая и до `EdPlugin_Init`).
+- **Автопоиск (`CollectCandidateDlls`):** сканируется строго `plugins\` рядом с `DINPUT8.dll` — сначала подпапки первого уровня `plugins\<папка>\*.dll` (рекомендуемый формат, чтобы DLL и её `.ini` удалялись одной папкой), затем прямые `plugins\*.dll`. Папки с суффиксом `.disabled` (без учёта регистра), файлы вне `plugins\` и глубже одного уровня вложенности полностью игнорируются (`LoadLibraryW` не вызывается). При совпадении `info.id` загружается первый по алфавиту, дубликат выгружается.
+- **UI и конфиг:** загруженные плагины автоматически появляются в разделе «Дополнения» оверлея `F6` со счётчиком хуков (`X/Y`), состояние сохраняется в `ed_loc_config.ini` как `plugin_<id>=0|1`.
+
+### Автоматические тесты (`cyrillic-hook/run_tests.bat`)
+Скрипт `run_tests.bat` компилирует с `/W4` и запускает наборы C++20 unit-тестов ядра + валидатор JSON:
+- `test_loc_core.cpp`: `LocArena` (8-байтное выравнивание, рост чанков, перезапись ключей), JSON/UTF-8 парсер (BOM, escape-последовательности, суррогатные пары), парсер бинарного формата `EDLP` v1 (включая реальные `ed_loc_en.bin` / `ed_loc_ru.bin` / `ed_loc_patch.json` / `ed_raw_patch.json`), матрица режимов RU/EN и парсинг `plugin_<id>=0|1`.
+- `test_plugin_loader.cpp`: `edplug::PluginManager` с mock-бэкендом (ABI v2, отсутствие экспортов, пустой `id`, дедупликация дублей, отказ `Init`, приоритет INI над `defaultEnabled`, `Toggle`, `ShutdownAll`), поиск кандидатов на диске (`plugins\<папка>\*.dll` + `plugins\*.dll`, игнорирование DLL вне `plugins\` и глубже 1 уровня), проверка экспортов `plugin-template/ed_plugin_example.dll` (если собран), а также юнит-тесты `edsdk::Context`, диспетчеров и `edsdk::VTableHook`.
+- `validate_patches.py`: валидация `ed_loc_patch.json` и `ed_raw_patch.json`.

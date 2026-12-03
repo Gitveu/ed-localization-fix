@@ -95,8 +95,10 @@ Both font libraries reside inside **`\global\global.ovl`** (`Win64\09\95b6ccd261
 ## 6. Repository layout
 
 - `extracted/` — extracted localization dictionaries (`english_uk.json`, `russian_ru.json`).
-- `cyrillic-hook/` — C++20 proxy DLL (`DINPUT8.dll`, `dinput8.cpp`, `dinput8.def`), `version.h`/`version.rc`, `build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`, `ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`.
-- Local-only (gitignored): `ovl/`, `fonts/`, `tools/`, `dist/`.
+- `cyrillic-hook/` — C++20 proxy DLL (`DINPUT8.dll`, `dinput8.cpp`, `dinput8.def`, `ed_loc_core.h`), plugin loader & unified SDK (`ed_plugin_api.h`, `ed_plugin_loader.h`, `ed_plugin_sdk.h`, `ed_hook_util.h`), unit tests (`test_loc_core.cpp`, `test_plugin_loader.cpp`, `run_tests.bat`), build/packaging scripts (`build.bat`, `pack_release.ps1`, `validate_patches.py`, `pack_loc_bin.py`), `version.h`/`version.rc`, and runtime assets (`ed_loc_patch.json`, `ed_raw_patch.json`, `ed_custom_fonts.gfx`, `ed_loc_en.bin`, `ed_loc_ru.bin`).
+- `plugin-template/` — standalone starter template (`ed_plugin_example.cpp`, `build_plugin.bat`) built on `#include "ed_plugin_sdk.h"`.
+- `docs/PLUGINS.md` — plugin developer guide (SDK reference, lifecycle rules, pure C-ABI v2).
+- Local-only (gitignored): `ovl/`, `fonts/`, `tools/`, `terminal.rdc`.
 
 ---
 
@@ -175,7 +177,7 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 
 ## 13. Active text patches (`ed_loc_patch.json` and `ed_raw_patch.json`)
 
-- `ed_loc_patch.json` (80 keys): Frontier Issue #84640 fixes, missing Odyssey suit feedback subtitles (`v01_suitfeedback_*`), `commonui_*`, unified `Флотоносец`, `Lynx Highliner`, duplicate `location_system_name`, `$TitleFont` distance units, and clipped `Mk II` module titles.
+- `ed_loc_patch.json` (97 keys): Frontier Issue #84640 fixes, missing Odyssey suit feedback subtitles (`v01_suitfeedback_*`), `commonui_*`, unified `Флотоносец`, `Lynx Highliner`, duplicate `location_system_name`, `$TitleFont` distance units, clipped `Mk II` module titles, SRV RoleSwitch (`Вызвать`/`Отменить вызов`, `Отм. стык.`, `Буровая`), squadron bank, and operations warnings.
 - `ed_raw_patch.json` (87 strings): server strings (`Mysterious Stranger`, `Stronghold Carrier`) and hardcoded 3D carrier jump / settlement room signage.
 
 ---
@@ -208,9 +210,27 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 
 ## 17. Versioning, diagnostics, maintenance, and other fixes
 
-- **Unified version (`cyrillic-hook/version.h` + `version.rc`):** embedded in PE `VS_VERSION_INFO`, overlay title (`ED RU FIX v1.0.0`), `ed_cyrillic_font.log` header (with git hash and `EliteDangerous64.exe` version from `RT_VERSION`), `config_version=1`, and release zip name (`ed-ru-fix-v<ver>-ed<game>.zip`).
-- **Diagnostics and logging:** startup rotation (`ed_cyrillic_font.log` → `ed_cyrillic_font.prev.log`), `SRWLOCK` thread-safety, 512 KB session cap (bypassed by `[CRASH]`), co-located proxy DLL detection (`[init] Co-located proxy DLLs: ...`), always-visible hook counter (`13/13` or red warning `⚠ Hooks: X/13`), and optional `debug_dump=1` (`ed_raw_dump.log`).
+- **Unified version (`cyrillic-hook/version.h` + `version.rc`):** embedded in PE `VS_VERSION_INFO`, overlay title (`ED RU FIX v1.2.0`), `ed_cyrillic_font.log` header (with git hash and `EliteDangerous64.exe` version from `RT_VERSION`), `config_version=1`, and release zip name (`ed-ru-fix-v<ver>-ed<game>.zip`).
+- **Diagnostics and logging:** startup rotation (`ed_cyrillic_font.log` → `ed_cyrillic_font.prev.log`), `SRWLOCK` thread-safety, 512 KB session cap (bypassed by `[CRASH]`), co-located proxy DLL detection (`[init] Co-located proxy DLLs: ...`), always-visible hook counter (`15/15` or red warning `⚠ Hooks: X/15`), and optional `debug_dump=1` (`ed_raw_dump.log`).
 - **Overlay and DLL lifecycle:** `Auto / RU / EN` overlay language (`overlay_lang=0|1|2`), human-readable hotkey names (`MapVirtualKeyW` + `GetKeyNameTextW`), monitor work-area clamping (`ClampOverlayToMonitor`), and safe `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
-- **Validation and CI (`validate_patches.py`, `.github/workflows/`):** `validate_patches.py` checks JSON integrity, UTF-8 without BOM, duplicates, and buffer size limits; `build-hook.yml` builds on `cyrillic-hook/**` changes and `release.yml` publishes release zips on `v*` tags.
+- **Validation and CI (`validate_patches.py`, `.github/workflows/`):** `validate_patches.py` checks JSON integrity, UTF-8 without BOM, duplicates, and buffer size limits; `build-hook.yml` builds and runs `run_tests.bat` on `cyrillic-hook/**` changes and `release.yml` publishes release zips on `v*` tags.
 - **Engineer Homeworld fix (`Hook_LookupEngineerField`):** normalizes server-translated Russian system names (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) and logs any unmapped non-ASCII `Homeworld`.
+- **EN-only keybind hints (`Hook_GetKeyNamesForLayout` `0x1405CAE20`, AOB):** forces `layoutId = 0x0409` (EN-US QWERTY) when `en_key_hints=1` so HUD/control prompts stay English regardless of keyboard layout without affecting chat input.
+- **Static SWF HTML (`Hook_ParseHtml` `0x14033DF60`, AOB):** translates single-span `DefineEditText` HTML strings (such as `RIGS` in `humanoid_hud`) via `ed_raw_patch.json` (`ExtractSingleHtmlTextSpan`).
 - **Crash logger (`CrashVehHandler`):** `AddVectoredExceptionHandler` logs fatal exceptions with `module+RVA`, registers, and 16 stack frames.
+
+---
+
+## 18. Modular plugin system (C-ABI v2 / `ed_plugin_sdk.h`)
+
+`DINPUT8.dll` embeds a dynamic plugin manager (`ed_plugin_loader.h`, C-ABI v2) that discovers DLLs strictly inside `plugins\` — first 1-level per-plugin folders `plugins\<folder>\*.dll` (so each plugin's DLL and `.ini` can be removed by deleting one folder) and then direct `plugins\*.dll` (folders ending with `.disabled` case-insensitively, DLLs outside `plugins\`, and deeper nesting are completely skipped without calling `LoadLibraryW`), surfaces toggles with hook counters (`X/Y`) inside the `F6` overlay, and persists states as `plugin_<id>=0|1` in `ed_loc_config.ini`.
+
+Plugins follow one single-header SDK (`cyrillic-hook/ed_plugin_sdk.h`, documented in [docs/PLUGINS.md](docs/PLUGINS.md) with a starter template in `plugin-template/`):
+- `#include "ed_plugin_sdk.h"` bundles `ed_plugin_api.h` + `ed_hook_util.h` under `edsdk::` (`FindPattern`, `ResolveRel32Call`, `ResolveRipRel`, `DetourN`, `VTableHook`, `PatchVTableSlot`, overlay/GDI helpers).
+- `edsdk::PluginDescriptor` defines metadata (`id`, `nameRu`, `nameEn`, `version`, `defaultEnabled`, `hooksTotal`), `edsdk::Context` / `edsdk::Runtime()` provides prefixed logging, atomic `IsEnabled()`, overlay queries, and INI helpers, and `ED_DEFINE_PLUGIN(desc, onInit, onShutdown, onEnabledChanged)` generates `DllMain` plus all 6 C-ABI v2 exports.
+
+### Automated tests (`cyrillic-hook/run_tests.bat`)
+Builds with `/W4` and runs the core C++20 unit test suites plus JSON validation:
+- `test_loc_core.cpp`: `LocArena`, JSON/UTF-8 parser, `EDLP` v1 packs, RU/EN matrix, `plugin_<id>` config.
+- `test_plugin_loader.cpp`: `PluginManager` lifecycle/dedup/discovery (`plugins\<folder>\*.dll` + `plugins\*.dll` only), starter template ABI v2 export verification when built, plus `edsdk::Context` and `edsdk::VTableHook` tests.
+- `validate_patches.py`: validates `ed_loc_patch.json` (97 keys) and `ed_raw_patch.json` (87 strings).
