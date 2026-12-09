@@ -107,5 +107,6 @@
   "gamestore2_page_vesselprebuilt": "Готовые сборки",
   "galaxy_map_security_high_criminal": "Выс. ур. преступности",
   "galaxy_map_security_low_criminal": "Низк. ур. преступности",
-  "galaxy_map_security_medium_criminal": "Сред. ур. преступности"
+  "galaxy_map_security_medium_criminal": "Сред. ур. преступности",
+  "int_panel_status_crime_warrant": "Выписан ордер"
 }
