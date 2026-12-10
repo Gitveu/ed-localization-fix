@@ -342,24 +342,26 @@ inline bool ParsePluginConfigLine(std::string_view line, std::string& outId, boo
 // Extracts the single inner text span from simple Scaleform HTML (e.g.
 // "<p align=\"center\"><font ...>RIGS</font></p>"). Returns true iff the input
 // contains at least one valid <...> tag and exactly one non-whitespace text run.
-inline bool ExtractSingleHtmlTextSpan(std::string_view html, size_t& outStart, size_t& outLen) {
+template <typename CharT>
+inline bool ExtractSingleHtmlTextSpanT(std::basic_string_view<CharT> html, size_t& outStart, size_t& outLen) {
     bool hasTag  = false;
     bool hasText = false;
     size_t i = 0;
     const size_t n = html.size();
     while (i < n) {
-        if (html[i] == '<') {
-            const size_t close = html.find('>', i + 1);
-            if (close == std::string_view::npos) return false;
+        if (html[i] == static_cast<CharT>('<')) {
+            const size_t close = html.find(static_cast<CharT>('>'), i + 1);
+            if (close == std::basic_string_view<CharT>::npos) return false;
             hasTag = true;
             i = close + 1;
         } else {
             const size_t start = i;
-            while (i < n && html[i] != '<') ++i;
+            while (i < n && html[i] != static_cast<CharT>('<')) ++i;
             bool nonWs = false;
             for (size_t k = start; k < i; ++k) {
-                const unsigned char c = static_cast<unsigned char>(html[k]);
-                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                const CharT c = html[k];
+                if (c != static_cast<CharT>(' ') && c != static_cast<CharT>('\t') &&
+                    c != static_cast<CharT>('\r') && c != static_cast<CharT>('\n')) {
                     nonWs = true;
                     break;
                 }
@@ -373,6 +375,14 @@ inline bool ExtractSingleHtmlTextSpan(std::string_view html, size_t& outStart, s
         }
     }
     return hasTag && hasText;
+}
+
+inline bool ExtractSingleHtmlTextSpan(std::string_view html, size_t& outStart, size_t& outLen) {
+    return ExtractSingleHtmlTextSpanT<char>(html, outStart, outLen);
+}
+
+inline bool ExtractSingleHtmlTextSpanW(std::wstring_view html, size_t& outStart, size_t& outLen) {
+    return ExtractSingleHtmlTextSpanT<wchar_t>(html, outStart, outLen);
 }
 
 } // namespace edloc

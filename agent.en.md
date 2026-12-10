@@ -177,8 +177,8 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 
 ## 13. Active text patches (`ed_loc_patch.json` and `ed_raw_patch.json`)
 
-- `ed_loc_patch.json` (97 keys): Frontier Issue #84640 fixes, missing Odyssey suit feedback subtitles (`v01_suitfeedback_*`), `commonui_*`, unified `Флотоносец`, `Lynx Highliner`, duplicate `location_system_name`, `$TitleFont` distance units, clipped `Mk II` module titles, SRV RoleSwitch (`Вызвать`/`Отменить вызов`, `Отм. стык.`, `Буровая`), squadron bank, and operations warnings.
-- `ed_raw_patch.json` (87 strings): server strings (`Mysterious Stranger`, `Stronghold Carrier`) and hardcoded 3D carrier jump / settlement room signage.
+- `ed_loc_patch.json` (110 keys): Frontier Issue #84640 fixes, missing Odyssey suit feedback subtitles (`v01_suitfeedback_*`), `commonui_*`, unified `Флотоносец`, `Lynx Highliner`, duplicate `location_system_name`, `$TitleFont` distance units, clipped `Mk II` module titles, SRV RoleSwitch (`Вызвать`/`Отменить вызов`, `Отм. стык.`, `Буровая`), squadron bank, operations warnings, and `4.5.0.0` store / crime labels.
+- `ed_raw_patch.json` (88 strings): server strings (`Mysterious Stranger`, `Stronghold Carrier`), hardcoded 3D carrier jump / settlement room signage, and static SWF HTML (`RIGS`, `Success ChANCE:`).
 
 ---
 
@@ -210,13 +210,13 @@ Scaleform GFx4 `FontMap::MapFont` (`0x14030BF40`) is strictly 1-to-1 with no gly
 
 ## 17. Versioning, diagnostics, maintenance, and other fixes
 
-- **Unified version (`cyrillic-hook/version.h` + `version.rc`):** embedded in PE `VS_VERSION_INFO`, overlay title (`ED RU FIX v1.2.0`), `ed_cyrillic_font.log` header (with git hash and `EliteDangerous64.exe` version from `RT_VERSION`), `config_version=1`, and release zip name (`ed-ru-fix-v<ver>-ed<game>.zip`).
+- **Unified version (`cyrillic-hook/version.h` + `version.rc`):** embedded in PE `VS_VERSION_INFO`, overlay title (`ED RU FIX v1.2.1`), `ed_cyrillic_font.log` header (with git hash and `EliteDangerous64.exe` version from `RT_VERSION`), `config_version=1`, and release zip name (`ed-ru-fix-v<ver>-ed<game>.zip`).
 - **Diagnostics and logging:** startup rotation (`ed_cyrillic_font.log` → `ed_cyrillic_font.prev.log`), `SRWLOCK` thread-safety, 512 KB session cap (bypassed by `[CRASH]`), co-located proxy DLL detection (`[init] Co-located proxy DLLs: ...`), always-visible hook counter (`15/15` or red warning `⚠ Hooks: X/15`), and optional `debug_dump=1` (`ed_raw_dump.log`).
 - **Overlay and DLL lifecycle:** `Auto / RU / EN` overlay language (`overlay_lang=0|1|2`), human-readable hotkey names (`MapVirtualKeyW` + `GetKeyNameTextW`), monitor work-area clamping (`ClampOverlayToMonitor`), and safe `DLL_PROCESS_DETACH` (`lpvReserved != nullptr` guard).
 - **Validation and CI (`validate_patches.py`, `.github/workflows/`):** `validate_patches.py` checks JSON integrity, UTF-8 without BOM, duplicates, and buffer size limits; `build-hook.yml` builds and runs `run_tests.bat` on `cyrillic-hook/**` changes and `release.yml` publishes release zips on `v*` tags.
 - **Engineer Homeworld fix (`Hook_LookupEngineerField`):** normalizes server-translated Russian system names (`Алиот`, `Сириус`, `Ахенар`, `Солнце`/`Сол`, `Колония`, `Вега`, `Процион`, `Альтаир`) and logs any unmapped non-ASCII `Homeworld`.
 - **EN-only keybind hints (`Hook_GetKeyNamesForLayout` `0x1405CAE20`, AOB):** forces `layoutId = 0x0409` (EN-US QWERTY) when `en_key_hints=1` so HUD/control prompts stay English regardless of keyboard layout without affecting chat input.
-- **Static SWF HTML (`Hook_ParseHtml` `0x14033DF60`, AOB):** translates single-span `DefineEditText` HTML strings (such as `RIGS` in `humanoid_hud`) via `ed_raw_patch.json` (`ExtractSingleHtmlTextSpan`).
+- **Static SWF HTML (`Hook_ParseHtmlW` `0x14033E130` / `0x14033F750`, AOB):** hooks `StyledText::ParseHtml(const wchar_t*, ...)` (covering both UTF-8 and UTF-16 paths including `DefineEditText` via `GFx::Translator`) and translates single-span HTML strings (`RIGS`, `Success ChANCE:`) via `ed_raw_patch.json` (`ExtractSingleHtmlTextSpanW`).
 - **Crash logger (`CrashVehHandler`):** `AddVectoredExceptionHandler` logs fatal exceptions with `module+RVA`, registers, and 16 stack frames.
 
 ---
@@ -233,4 +233,4 @@ Plugins follow one single-header SDK (`cyrillic-hook/ed_plugin_sdk.h`, documente
 Builds with `/W4` and runs the core C++20 unit test suites plus JSON validation:
 - `test_loc_core.cpp`: `LocArena`, JSON/UTF-8 parser, `EDLP` v1 packs, RU/EN matrix, `plugin_<id>` config.
 - `test_plugin_loader.cpp`: `PluginManager` lifecycle/dedup/discovery (`plugins\<folder>\*.dll` + `plugins\*.dll` only), starter template ABI v2 export verification when built, plus `edsdk::Context` and `edsdk::VTableHook` tests.
-- `validate_patches.py`: validates `ed_loc_patch.json` (97 keys) and `ed_raw_patch.json` (87 strings).
+- `validate_patches.py`: validates `ed_loc_patch.json` (110 keys) and `ed_raw_patch.json` (88 strings).

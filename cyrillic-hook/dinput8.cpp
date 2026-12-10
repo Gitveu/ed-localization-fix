@@ -263,7 +263,8 @@ static edplug::PluginManager                 g_PluginMgr;
 static std::unordered_map<std::string, bool> g_PluginEnabledCfg;
 static std::unordered_map<std::string, int>  g_PluginHotkeys;
 static std::unordered_map<std::string, bool> g_PluginHkWasDown;
-static bool                                  g_PluginsDiscovered = false;
+static volatile LONG                         g_PluginsDiscovered = 0;
+static SRWLOCK                               g_PluginDiscoverLock = SRWLOCK_INIT;
 
 struct TrackedLocEntry {
     uint64_t    origPtr = 0;
@@ -1253,10 +1254,17 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
     return g_OrigCreateTexture2D(pDev, pDesc, pInit, ppTex);
 }
 
+static void DiscoverAndLoadPluginsOnce();
+
 static HRESULT WINAPI Hook_D3D11CreateDevice(
     void* pAdapter, uint32_t DriverType, HMODULE Software, uint32_t Flags,
     const uint32_t* pFeatureLevels, uint32_t FeatureLevels, uint32_t SDKVersion,
     void** ppDevice, uint32_t* pFeatureLevel, void** ppImmediateContext) {
+
+    // Wait for (or trigger) plugin discovery before the first D3D11 device is created.
+    if (InterlockedCompareExchange(&g_PluginsDiscovered, 0, 0) == 0) {
+        DiscoverAndLoadPluginsOnce();
+    }
 
     HRESULT hr = g_OrigD3D11CreateDevice(
         pAdapter, DriverType, Software, Flags,
@@ -1958,43 +1966,64 @@ static void* __fastcall Hook_GetKeyNamesForLayout(void* kbDev, uint32_t layoutId
 }
 
 // ============================================================================
-// Hook 9: GFx::Text::DocView::ParseHtml (0x14033df60 in 4.4.2.1)
-// Intercepts static DefineEditText initial HTML strings baked into SWFs
-// (such as "<p ...>RIGS</font></p>" in humanoid_hud) that bypass AS3 setters,
-// and applies matching entries from ed_raw_patch.json.
+// Hook 9: GFx::Text::StyledText::ParseHtml (wchar_t*, 0x14033e130 in 4.4.2.1 /
+// 0x14033f750 in 4.5.0.0)
+// Single convergence point for both UTF-8 and UTF-16 ParseHtml paths (including
+// DefineEditText initial HTML processed through GFx::Translator, such as "RIGS"
+// in humanoid_hud and "Success ChANCE:" in cockpitexternalpanel).
 // ============================================================================
-using ParseHtmlFn = bool(__fastcall*)(
-    void* docView, const char* pstr, size_t length, uint64_t a4,
+using ParseHtmlWFn = bool(__fastcall*)(
+    void* styledText, const wchar_t* pstr, size_t length, uint64_t a4,
     uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9);
-static DetourN     g_ParseHtmlDetour;
-static ParseHtmlFn g_OrigParseHtml = nullptr;
+static DetourN      g_ParseHtmlDetour;
+static ParseHtmlWFn g_OrigParseHtmlW = nullptr;
 
-static bool __fastcall Hook_ParseHtml(
-    void* docView, const char* pstr, size_t length, uint64_t a4,
+static bool __fastcall Hook_ParseHtmlW(
+    void* styledText, const wchar_t* pstr, size_t length, uint64_t a4,
     uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
 
     if (IsRawActive() && pstr && length > 0 && length < 512) {
-        const std::string_view html(pstr, length);
+        const std::wstring_view html(pstr, length);
         size_t spanStart = 0, spanLen = 0;
-        if (edloc::ExtractSingleHtmlTextSpan(html, spanStart, spanLen)) {
-            std::string rebuilt;
-            bool found = false;
-            AcquireSRWLockShared(&g_PatchDataLock);
-            auto it = g_RawPatches.find(html.substr(spanStart, spanLen));
-            if (it != g_RawPatches.end()) {
-                rebuilt.reserve(length - spanLen + it->second.size());
-                rebuilt.append(html.data(), spanStart);
-                rebuilt.append(it->second);
-                rebuilt.append(html.data() + spanStart + spanLen, length - (spanStart + spanLen));
-                found = true;
-            }
-            ReleaseSRWLockShared(&g_PatchDataLock);
-            if (found) {
-                return g_OrigParseHtml(docView, rebuilt.c_str(), rebuilt.size(), a4, a5, a6, a7, a8, a9);
+        if (edloc::ExtractSingleHtmlTextSpanW(html, spanStart, spanLen)) {
+            char utf8Buf[512];
+            const int utf8Len = WideCharToMultiByte(
+                CP_UTF8, 0, pstr + spanStart, static_cast<int>(spanLen),
+                utf8Buf, static_cast<int>(sizeof(utf8Buf)), nullptr, nullptr);
+            if (utf8Len > 0) {
+                std::string matched;
+                bool found = false;
+                AcquireSRWLockShared(&g_PatchDataLock);
+                auto it = g_RawPatches.find(std::string_view(utf8Buf, static_cast<size_t>(utf8Len)));
+                if (it != g_RawPatches.end()) {
+                    matched = it->second;
+                    found = true;
+                }
+                ReleaseSRWLockShared(&g_PatchDataLock);
+
+                if (found) {
+                    const int replWLen = MultiByteToWideChar(
+                        CP_UTF8, 0, matched.data(), static_cast<int>(matched.size()), nullptr, 0);
+                    if (replWLen > 0) {
+                        std::wstring rebuilt;
+                        rebuilt.resize(length - spanLen + static_cast<size_t>(replWLen));
+                        memcpy(rebuilt.data(), pstr, spanStart * sizeof(wchar_t));
+                        MultiByteToWideChar(
+                            CP_UTF8, 0, matched.data(), static_cast<int>(matched.size()),
+                            rebuilt.data() + spanStart, replWLen);
+                        const size_t tailOff = spanStart + spanLen;
+                        memcpy(rebuilt.data() + spanStart + static_cast<size_t>(replWLen),
+                               pstr + tailOff, (length - tailOff) * sizeof(wchar_t));
+                        return g_OrigParseHtmlW(
+                            styledText, rebuilt.c_str(), rebuilt.size(), a4, a5, a6, a7, a8, a9);
+                    }
+                } else if (g_CfgDebugDump) {
+                    DumpUnpatchedRawString("html", std::string_view(utf8Buf, static_cast<size_t>(utf8Len)));
+                }
             }
         }
     }
-    return g_OrigParseHtml(docView, pstr, length, a4, a5, a6, a7, a8, a9);
+    return g_OrigParseHtmlW(styledText, pstr, length, a4, a5, a6, a7, a8, a9);
 }
 
 // ============================================================================
@@ -2110,13 +2139,24 @@ static EdPluginHostApi MakePluginHostApi() {
 }
 
 static void DiscoverAndLoadPluginsOnce() {
-    if (g_PluginsDiscovered) return;
-    g_PluginsDiscovered = true;
+    AcquireSRWLockExclusive(&g_PluginDiscoverLock);
+    if (InterlockedCompareExchange(&g_PluginsDiscovered, 0, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_PluginDiscoverLock);
+        return;
+    }
 
     wchar_t baseDir[MAX_PATH] = {};
-    if (!GetModuleFileNameW(g_SelfModule, baseDir, MAX_PATH)) return;
+    if (!GetModuleFileNameW(g_SelfModule, baseDir, MAX_PATH)) {
+        InterlockedExchange(&g_PluginsDiscovered, 1);
+        ReleaseSRWLockExclusive(&g_PluginDiscoverLock);
+        return;
+    }
     wchar_t* slash = wcsrchr(baseDir, L'\\');
-    if (!slash) return;
+    if (!slash) {
+        InterlockedExchange(&g_PluginsDiscovered, 1);
+        ReleaseSRWLockExclusive(&g_PluginDiscoverLock);
+        return;
+    }
     *slash = L'\0';
 
     const EdPluginHostApi api = MakePluginHostApi();
@@ -2136,6 +2176,8 @@ static void DiscoverAndLoadPluginsOnce() {
     }
     LogMsg("[plugins] Discovery complete: %zu loaded, %zu failed.",
            g_PluginMgr.Plugins().size(), g_PluginMgr.FailedPlugins().size());
+    InterlockedExchange(&g_PluginsDiscovered, 1);
+    ReleaseSRWLockExclusive(&g_PluginDiscoverLock);
 }
 
 // ============================================================================
@@ -3868,24 +3910,22 @@ static void InstallHooks() {
             }
         }
 
-        // 9. Hook GFx::Text::DocView::ParseHtml (0x14033df60) for static SWF DefineEditText HTML (e.g. "RIGS")
+        // 9. Hook GFx::Text::StyledText::ParseHtml (wchar_t*, 0x14033e130 / 0x14033f750)
+        // Covers both UTF-8 and UTF-16 ParseHtml callers (including DefineEditText via GFx::Translator)
         {
-            static const int16_t kParseHtmlPat[] = {
-                0x48, 0x89, 0x5C, 0x24, 0x08,
-                0x48, 0x89, 0x6C, 0x24, 0x10,
-                0x48, 0x89, 0x74, 0x24, 0x18,
-                0x48, 0x89, 0x7C, 0x24, 0x20,
-                0x41, 0x56, 0x48, 0x83, 0xEC, 0x50,
-                0x4C, 0x8B, 0xF1, 0x48, 0x8B, 0xFA,
-                0x48, 0x8B, 0x0D, -1, -1, -1, -1,
-                0x4A, 0x8D, 0x14, 0x45, 0x02, 0x00, 0x00, 0x00,
-                0x49, 0x8B, 0xD8
+            static const int16_t kParseHtmlWPat[] = {
+                0x4C, 0x89, 0x4C, 0x24, 0x20,
+                0x48, 0x89, 0x4C, 0x24, 0x08,
+                0x55, 0x53, 0x57, 0x41, 0x55,
+                0x48, 0x8D, 0xAC, 0x24, 0x68, 0xFD, 0xFF, 0xFF,
+                0x48, 0x81, 0xEC, 0x98, 0x03, 0x00, 0x00,
+                0x49, 0x8B, 0xF8, 0x48, 0x8B, 0xDA, 0x4C, 0x8B, 0xE9
             };
-            if (uint8_t* addr = FindPattern(ts, kParseHtmlPat, sizeof(kParseHtmlPat) / sizeof(kParseHtmlPat[0]))) {
-                if (g_ParseHtmlDetour.Install(addr, reinterpret_cast<void*>(&Hook_ParseHtml), 20)) {
-                    g_OrigParseHtml = reinterpret_cast<ParseHtmlFn>(g_ParseHtmlDetour.trampoline);
+            if (uint8_t* addr = FindPattern(ts, kParseHtmlWPat, sizeof(kParseHtmlWPat) / sizeof(kParseHtmlWPat[0]))) {
+                if (g_ParseHtmlDetour.Install(addr, reinterpret_cast<void*>(&Hook_ParseHtmlW), 15)) {
+                    g_OrigParseHtmlW = reinterpret_cast<ParseHtmlWFn>(g_ParseHtmlDetour.trampoline);
                     ++hooksOk;
-                    LogMsg("[raw] DocView::ParseHtml hook installed at %p", addr);
+                    LogMsg("[raw] StyledText::ParseHtml(wchar_t*) hook installed at %p", addr);
                 }
             }
         }

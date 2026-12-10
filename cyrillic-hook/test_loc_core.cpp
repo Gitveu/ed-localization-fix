@@ -253,6 +253,12 @@ static void TestSimpleHtmlSpanExtraction() {
     CHECK(edloc::ExtractSingleHtmlTextSpan(rigHtml, s, l));
     CHECK(rigHtml.substr(s, l) == "RIGS");
 
+    const std::wstring_view chanceHtmlW =
+        L"<p align=\"left\"><font size=\"26\" color=\"#ff0000\" "
+        L"letterSpacing=\"0.00\" kerning=\"1\">Success ChANCE:</font></p>";
+    CHECK(edloc::ExtractSingleHtmlTextSpanW(chanceHtmlW, s, l));
+    CHECK(chanceHtmlW.substr(s, l) == L"Success ChANCE:");
+
     // Multi-segment HTML must be rejected so sentences are never partially altered
     CHECK(!edloc::ExtractSingleHtmlTextSpan("<font>A</font><font>B</font>", s, l));
     CHECK(!edloc::ExtractSingleHtmlTextSpan("<p>Hello <b>World</b></p>", s, l));

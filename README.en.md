@@ -2,7 +2,7 @@
 
 # ED RU FIX
 
-Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a proxy `DINPUT8.dll`. Original game files and `Win64` archives on disk are never modified.
+Runtime localization, font, and UI fix for **Elite Dangerous** (`4.5.0.0`) via a proxy `DINPUT8.dll`. Original game files and `Win64` archives on disk are never modified.
 
 <table>
   <tr>
@@ -25,7 +25,7 @@ Runtime localization, font, and UI fix for **Elite Dangerous** (`4.4.2.1`) via a
 
 - **Fonts and Cyrillic rendering:** fixes missing-glyph squares across UI screens, the `Ь → Й` glyph bug in `Euro Caps`, and missing `Ь` / `Ъ` glyphs plus kerning on Odyssey 3D terminals (`TextMesh`).
 - **Optional EN-style font pack (`ed_custom_fonts.gfx`):** preserves the original English fonts (`Euro Caps`, `Telegrama Render`, `Sintony`) with added Cyrillic glyphs (off by default, toggleable in the overlay).
-- **Text fixes:** 97 localization key overrides (`ed_loc_patch.json`, including Frontier Issue #84640) and 87 hardcoded 3D signs, static SWF HTML headers (`DocView::ParseHtml`), and server strings (`ed_raw_patch.json`).
+- **Text fixes:** 110 localization key overrides (`ed_loc_patch.json`, including Frontier Issue #84640) and 88 hardcoded 3D signs, static SWF HTML headers (`StyledText::ParseHtml`), and server strings (`ed_raw_patch.json`).
 - **Live `RU ↔ EN` UI switching:** works in both directions via `ed_loc_en.bin` and `ed_loc_ru.bin` (takes effect after relogging to the Main Menu, no launcher restart required).
 - **EN-only keybind hints:** `EN-only keybind hints` (`en_key_hints=1` in `ed_loc_config.ini`, enabled by default) forces English keycap labels in HUD and controls prompts regardless of the active Windows keyboard layout without affecting chat input.
 - **High-FOV UI clipping fix:** compensates curved panel edge depth without altering world FOV.
