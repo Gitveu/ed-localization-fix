@@ -109,5 +109,6 @@
   "galaxy_map_security_low_criminal": "Низк. ур. преступности",
   "galaxy_map_security_medium_criminal": "Сред. ур. преступности",
   "int_panel_status_crime_warrant": "Выписан ордер",
-  "galaxy_map_info_state_anarchy": "Анархия"
+  "galaxy_map_info_state_anarchy": "Анархия",
+  "faction_lawless": "Анархия"
 }
